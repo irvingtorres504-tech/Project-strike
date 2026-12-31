@@ -1,0 +1,34 @@
+# Render Blueprint: one web service that serves both the game client and the game server.
+# In the Render dashboard choose New > Blueprint and pick this repository.
+services:
+  - type: web
+    name: project-strike
+    runtime: node
+    # "free" sleeps after 15 minutes without traffic and has a tenth of a CPU.
+    # For regular play use 0.5c-512mb or larger.
+    plan: free
+    # Pick the region closest to your players before the first deploy; it cannot be changed later.
+    # oregon, ohio, virginia, frankfurt or singapore
+    region: oregon
+    # Matches live in the memory of one process, so keep this at a single instance.
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeployTrigger: commit
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: AUTH_SECRET
+        generateValue: true
+      # Lasting statistics are optional. To turn them on, uncomment this entry and the
+      # databases block below. A free Render database is deleted some weeks after it is created.
+      # - key: DATABASE_URL
+      #   fromDatabase:
+      #     name: project-strike-db
+      #     property: connectionString
+
+# databases:
+#   - name: project-strike-db
+#     plan: 0.1c-256mb
+#     region: oregon
+#     ipAllowList: []
