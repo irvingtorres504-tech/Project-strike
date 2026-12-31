@@ -1,6 +1,6 @@
 import { io, type Socket } from 'socket.io-client';
 import {
-  PROTOCOL_VERSION, type ClientToServer, type JoinResult, type RoomOptions, type ServerToClient,
+  PROTOCOL_VERSION, type ClientToServer, type JoinResult, type Loadout, type RoomOptions, type ServerToClient,
 } from '@strike/shared';
 import { game } from '../game/game.ts';
 import { app, setApp, toast } from '../state/app.ts';
@@ -45,6 +45,9 @@ export function ask<T>(event: keyof ClientToServer, ...args: unknown[]): Promise
   });
 }
 
+/** What the player has chosen, as the server wants it. */
+const loadout = (): Loadout => { const { primary, secondary, ability } = settings(); return { primary, secondary, ability }; };
+
 function entered(r: JoinResult): void {
   leaving = false;
   setApp({ room: r.room, myIdx: r.idx, invite: '', overlay: 'none' });
@@ -54,7 +57,7 @@ function entered(r: JoinResult): void {
   game.enterRoom(r.room.map, r.idx, r.resumed);
   const self = r.room.players.find((p) => p.idx === r.idx);
   if (r.resumed && self?.deployed) { setApp({ screen: 'playing' }); game.begin(); } else setApp({ screen: 'lobby' });
-  void ask('player:loadout', settings().primary).catch(() => {});
+  void ask('player:loadout', loadout()).catch(() => {});
 }
 
 function clearRoom(): void {
@@ -103,9 +106,10 @@ export const actions = {
   leave(): void { clearRoom(); void sayLeft(); },
   configure: (o: Partial<RoomOptions>) => guarded(() => ask('room:configure', o)),
   team: (t: 'attackers' | 'defenders' | 'auto') => guarded(() => ask('player:team', t)),
-  async loadout(primary: ReturnType<typeof settings>['primary']): Promise<void> {
-    useSettings.getState().set({ primary });
-    if (app().room) await ask('player:loadout', primary).catch((e: Error) => toast(e.message, true));
+  /** Change part of the loadout, or all of it. */
+  async loadout(change: Partial<Loadout>): Promise<void> {
+    useSettings.getState().set(change);
+    if (app().room) await ask('player:loadout', loadout()).catch((e: Error) => toast(e.message, true));
   },
   deploy: () => guarded(async () => {
     await ask('player:deploy');

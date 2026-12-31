@@ -1,5 +1,6 @@
 import { create } from 'zustand';
-import type { PrimaryId } from '@strike/shared';
+import { isAbility, isPrimary, isSecondary, type AbilityId, type PrimaryId, type SecondaryId } from '@strike/shared';
+import { cleanBinds, DEFAULT_BINDS, type Binds } from './binds.ts';
 
 export type Quality = 'low' | 'medium' | 'high';
 
@@ -18,7 +19,14 @@ export interface Settings {
   crosshairSize: number;
   crosshairGap: number;
   crosshairDot: boolean;
+  /** Press once to keep going instead of holding the key. */
+  toggleSprint: boolean;
+  toggleCrouch: boolean;
+  binds: Binds;
+  /* Loadout, remembered between visits. */
   primary: PrimaryId;
+  secondary: SecondaryId;
+  ability: AbilityId;
 }
 
 export const DEFAULTS: Settings = {
@@ -26,7 +34,9 @@ export const DEFAULTS: Settings = {
   master: 0.8, effects: 1, ambience: 0.5,
   quality: 'medium', viewBob: true, showStats: false,
   crosshairColor: '#7dffb0', crosshairSize: 6, crosshairGap: 3, crosshairDot: false,
-  primary: 'rifle',
+  toggleSprint: false, toggleCrouch: false,
+  binds: DEFAULT_BINDS,
+  primary: 'rifle', secondary: 'pistol', ability: 'overdrive',
 };
 
 const KEY = 'strike.settings';
@@ -37,7 +47,13 @@ function load(): Settings {
     // Keep only known keys whose type still matches.
     const out = { ...DEFAULTS } as Record<string, unknown>;
     for (const [k, v] of Object.entries(DEFAULTS)) if (typeof raw[k] === typeof v) out[k] = raw[k];
-    return out as unknown as Settings;
+    const s = out as unknown as Settings;
+    // Values that name something in the game may come from an older version.
+    s.binds = cleanBinds(raw.binds);
+    if (!isPrimary(s.primary)) s.primary = DEFAULTS.primary;
+    if (!isSecondary(s.secondary)) s.secondary = DEFAULTS.secondary;
+    if (!isAbility(s.ability)) s.ability = DEFAULTS.ability;
+    return s;
   } catch {
     return DEFAULTS;
   }
@@ -50,7 +66,11 @@ export const useSettings = create<Settings & { set: (p: Partial<Settings>) => vo
     const { set: _s, reset: _r, ...data } = get();
     try { localStorage.setItem(KEY, JSON.stringify(data)); } catch { /* private mode */ }
   },
-  reset: () => get().set({ ...DEFAULTS, primary: get().primary }),
+  /** Everything except the loadout and the controls, which have their own button. */
+  reset: () => {
+    const { primary, secondary, ability, binds, toggleSprint, toggleCrouch } = get();
+    get().set({ ...DEFAULTS, primary, secondary, ability, binds, toggleSprint, toggleCrouch });
+  },
 }));
 
 export const settings = (): Settings => useSettings.getState();

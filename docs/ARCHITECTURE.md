@@ -18,11 +18,17 @@ kills, the charge, rounds and scores. A client sends only which buttons are held
 - **Shots** are traced on the server. Before testing a hit it moves the other players back to where the shooter saw
   them, by at most 400 ms.
 - **Snapshots** go out 20 times a second, also in binary. A connection that falls behind skips them instead of queueing.
+- **Room state is written for each recipient.** In Impostor mode it hides roles, deaths and scores that player may not know.
+- **Things on the ground** (guns, crates, clouds, bodies) are sent as one whole list, only in the tick it changes and to
+  whoever arrives. Grenades are announced once: every client steps the same flight, and only the moment they go off is sent.
 
+`Room` owns the players, the clock and combat. Each mode is a module next to it (`bomb.ts`, `hotspot.ts`, `impostor.ts`,
+`deathmatch.ts`), and so are things on the ground (`items.ts`) and grenades, abilities and powers (`powers.ts`).
 ## The client hides the delay
 
-- **Your own movement is predicted.** The client runs the same `stepPlayer` function as the server. When a snapshot
-  arrives it restarts from the server's state and replays the inputs the server has not seen.
+- **Your own actions are predicted.** Movement, sprint, throws, abilities and crate powers go through the same `stepPlayer`
+  function on both sides. When a snapshot arrives the client restarts from the server's state and replays the inputs the
+  server has not seen. Picking things up is not predicted: it happens when the server says so.
 - **Other players are interpolated** about 100 ms in the past, more when the connection jitters.
 - **Shots feel instant.** Sound, recoil, tracers and impacts play at once. Hit markers and damage wait for the server.
   Spread comes from a seed both sides compute, so the tracer you see is the bullet the server tests.
@@ -59,11 +65,17 @@ next restart. If it fails later the game keeps running, but matches that finish 
   shadows are real-time.
 - Map geometry is merged by material, so the number of draw calls does not grow with the number of objects.
 - The first-person weapon is a second scene drawn on top, so it never sinks into walls.
+- Smoke is ray-marched, equally thick on every quality setting. Nobody sees through it by turning the graphics down.
+- The number of lights never changes during a match, because that would rebuild every shader.
 
+## Keys
+
+`apps/client/src/state/binds.ts` lists every action and its default keys. A binding is a physical key, a mouse button or a
+wheel direction. Prompts and menus ask it for the key to show, so none is written into the interface.
 ## Tests
 
 | Command | What it checks |
 | --- | --- |
-| `npm test` | Movement, collision, maps, rules, combat, bomb, sessions over real sockets, both stores, every sound |
+| `npm test` | Movement, collision, maps, rules, combat, every mode, grenades and powers, Impostor secrets, random play in every mode and map, sessions over real sockets, both stores, prediction, keys, every sound |
 | `npm run test:e2e` | Full matches between separate Chrome sessions on a production build |
 | `npm run test:load` | Server time and bandwidth with full rooms |

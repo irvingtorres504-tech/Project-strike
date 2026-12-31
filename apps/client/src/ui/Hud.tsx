@@ -1,133 +1,35 @@
-import { useEffect, useRef } from 'react';
-import { BombState, Phase, WEAPONS, wrapAngle, type RosterEntry, type Team, type WeaponId } from '@strike/shared';
-import { game } from '../game/game.ts';
-import { nameOf, useApp } from '../state/app.ts';
-import { live, useHud, type FeedItem } from '../state/hud.ts';
-import { settings, useSettings } from '../state/settings.ts';
-import { clock, cx, TEAM_NAME, TEAM_TEXT } from './kit.tsx';
-import { floorPlan, PX } from './mapArt.tsx';
+import { useRef, type CSSProperties, type ReactNode } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import {
+  ABILITIES, AEGIS, BombState, IMPOSTOR, isRoundMode, isTeamMode, NADE_ORDER, NADES, Phase, PLAYER_COLORS, POWERS, STREAK_KILLS, WEAPONS,
+  type Role, type RoomState, type RosterEntry, type Team, type WeaponId,
+} from '@strike/shared';
+import { ROLE_NAME } from '../game/words.ts';
+import { me, nameOf, useApp } from '../state/app.ts';
+import { live, useHud, type FeedItem, type HudState } from '../state/hud.ts';
+import type { ActionId } from '../state/binds.ts';
+import { useSettings } from '../state/settings.ts';
+import { HOLDER_COLOR, Radar, Reticle, useFrameLoop } from './canvas.tsx';
+import { Icon, type IconId } from './icons.tsx';
+import { clock, cx, Key, ROLE_FILL, TEAM_NAME, TEAM_TEXT, useKey } from './kit.tsx';
+import { ranked } from './standings.ts';
 import { WeaponArt } from './thumbs.tsx';
 
-/** Run a drawing function every frame for as long as the component is mounted. */
-function useFrameLoop(fn: () => void): void {
-  const ref = useRef(fn); ref.current = fn;
-  useEffect(() => {
-    let id = 0;
-    const loop = (): void => { ref.current(); id = requestAnimationFrame(loop); };
-    id = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(id);
-  }, []);
-}
+/** Part of the HUD state, so a panel only draws again when something it shows has changed. */
+const usePart = <K extends keyof HudState>(...keys: K[]): Pick<HudState, K> => useHud(useShallow((s) => Object.fromEntries(keys.map((k) => [k, s[k]])) as Pick<HudState, K>));
 
-/** Crosshair, hit marker and damage direction, drawn on one canvas. */
-function Reticle() {
-  const ref = useRef<HTMLCanvasElement>(null);
+/** A tint of smoke around the camera, on top of the scene's own fog, and the white of a flashbang. Over the world, under everything the player reads. */
+function Veil() {
+  const fog = useRef<HTMLDivElement>(null), flash = useRef<HTMLDivElement>(null);
   useFrameLoop(() => {
-    const c = ref.current!, w = innerWidth, h = innerHeight, k = Math.min(2, devicePixelRatio);
-    if (c.width !== Math.round(w * k) || c.height !== Math.round(h * k)) { c.width = Math.round(w * k); c.height = Math.round(h * k); }
-    const g = c.getContext('2d')!;
-    g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, w, h);
-    const x = Math.round(w / 2), y = Math.round(h / 2), s = settings(), v = game.view, t = game.time;
-
-    if (game.alive) {
-      const scope = WEAPONS[v.id].ads.scope, aiming = v.ads > 0.6;
-      const show = v.id === 'knife' || (!aiming && !scope) || (v.id === 'shotgun');
-      if (show) {
-        const gap = Math.round(s.crosshairGap + (v.id === 'knife' ? 3 : Math.min(90, live.spread))), l = s.crosshairSize;
-        const arms: [number, number, number, number][] = [[x - 1, y - gap - l, 2, l], [x - 1, y + gap, 2, l], [x - gap - l, y - 1, l, 2], [x + gap, y - 1, l, 2]];
-        if (s.crosshairDot) arms.push([x - 1, y - 1, 2, 2]);
-        g.fillStyle = 'rgba(0,0,0,0.55)'; for (const a of arms) g.fillRect(a[0] - 1, a[1] - 1, a[2] + 2, a[3] + 2);
-        g.fillStyle = s.crosshairColor; for (const a of arms) g.fillRect(...a);
-      } else if (v.id === 'rifle' && aiming) {
-        // The reflex sight's projected dot.
-        g.fillStyle = 'rgba(255,60,40,0.3)'; g.beginPath(); g.arc(x, y, 5, 0, 7); g.fill();
-        g.fillStyle = '#ff4a30'; g.beginPath(); g.arc(x, y, 2, 0, 7); g.fill();
-      }
-    }
-
-    const hit = t - live.hitAt;
-    if (live.hitAt > 0 && hit < 0.32) {
-      const f = 1 - hit / 0.32, r = 6 + (1 - f) * 5 + (live.hitKill ? 3 : 0), l = live.hitKill ? 11 : 8;
-      g.globalAlpha = f; g.lineCap = 'round';
-      for (const [col, lw] of [['#000', 4], [live.hitKill ? '#ff4b3e' : live.hitHead ? '#ffc94b' : '#fff', 2]] as const) {
-        g.strokeStyle = col; g.lineWidth = lw; g.beginPath();
-        for (const [a, b] of [[1, 1], [1, -1], [-1, 1], [-1, -1]] as const) { g.moveTo(x + a * r, y + b * r); g.lineTo(x + a * (r + l), y + b * (r + l)); }
-        g.stroke();
-      }
-      g.globalAlpha = 1;
-    }
-
-    // Arcs point at whoever is shooting; the edges flush red with recent damage.
-    let hurt = 0;
-    for (const d of live.hurt) {
-      const age = t - d.at;
-      if (age > 1.4) continue;
-      const f = 1 - age / 1.4;
-      hurt = Math.max(hurt, f * f * Math.min(1, 0.35 + d.dmg / 70));
-      if (Math.hypot(d.dx, d.dz) < 0.05) continue;
-      const bearing = wrapAngle(Math.atan2(d.dx, d.dz) - live.yaw), a = -bearing - Math.PI / 2, wide = 0.2 + Math.min(0.35, d.dmg / 160);
-      g.strokeStyle = `rgba(255,70,50,${f * 0.9})`; g.lineWidth = 9; g.lineCap = 'butt';
-      g.beginPath(); g.arc(x, y, Math.min(w, h) * 0.2, a - wide, a + wide); g.stroke();
-    }
-    const low = game.alive ? Math.max(0, 1 - (useHud.getState().hp || 100) / 35) * 0.4 : 0, red = Math.max(hurt * 0.65, low);
-    if (red > 0.01) {
-      const e = g.createRadialGradient(x, y, h * 0.42, x, y, Math.hypot(x, y));
-      e.addColorStop(0, 'rgba(140,10,0,0)'); e.addColorStop(1, `rgba(150,12,0,${red})`);
-      g.fillStyle = e; g.fillRect(0, 0, w, h);
-    }
+    const f = fog.current!.style, w = flash.current!.style;
+    f.opacity = String(live.fogged * 0.3); f.backgroundColor = live.fogColor; f.visibility = live.fogged > 0 ? 'visible' : 'hidden';
+    w.opacity = String(live.flash); w.visibility = live.flash > 0 ? 'visible' : 'hidden';
   });
-  return <canvas ref={ref} className="absolute inset-0 size-full" />;
+  return <><div ref={fog} className="invisible absolute inset-0" data-testid="fog" /><div ref={flash} className="invisible absolute inset-0 bg-white" data-testid="flash" /></>;
 }
 
-const RADAR = 176;
-
-function Radar() {
-  const ref = useRef<HTMLCanvasElement>(null);
-  const area = useHud((s) => s.area);
-  useFrameLoop(() => {
-    const c = ref.current!, k = Math.min(2, devicePixelRatio), id = game.mapId;
-    if (c.width !== RADAR * k) c.width = c.height = RADAR * k;
-    const g = c.getContext('2d')!;
-    g.setTransform(k, 0, 0, k, 0, 0);
-    g.fillStyle = '#0c1013'; g.fillRect(0, 0, RADAR, RADAR);
-    if (!id || !game.map) return;
-    const plan = floorPlan(id), def = game.map.def, scale = 3.1, mid = RADAR / 2;
-    const room = useApp.getState().room, team = room?.players.find((p) => p.idx === game.myIdx)?.team ?? 'none';
-    g.save(); g.translate(mid, mid); g.rotate(live.yaw); g.scale(scale, scale); g.translate(-live.x, -live.z);
-    g.globalAlpha = 0.85; g.drawImage(plan, -def.size.x, -def.size.z, plan.width / PX, plan.height / PX); g.globalAlpha = 1;
-    const dot = (x: number, z: number, col: string, r = 1.15): void => { g.fillStyle = '#0c1013'; g.beginPath(); g.arc(x, z, r + 0.35, 0, 7); g.fill(); g.fillStyle = col; g.beginPath(); g.arc(x, z, r, 0, 7); g.fill(); };
-    for (const r of game.remotes.values()) {
-      const friend = team !== 'none' && r.team === team;
-      // Enemies give themselves away only by firing nearby.
-      if (friend) {
-        dot(r.x, r.z, team === 'attackers' ? '#e9b44c' : '#62b1d8');
-        g.strokeStyle = '#ebe8dc'; g.lineWidth = 0.4; g.beginPath(); g.moveTo(r.x, r.z); g.lineTo(r.x - Math.sin(r.yaw) * 2.6, r.z - Math.cos(r.yaw) * 2.6); g.stroke();
-      } else if (game.time - r.firedAt < 1.2 && Math.hypot(r.x - live.x, r.z - live.z) < 45) dot(r.x, r.z, '#ff4b3e');
-    }
-    const b = game.bomb;
-    if (b.state === BombState.Planted || (team === 'attackers' && b.state === BombState.Dropped)) {
-      const on = b.state !== BombState.Planted || Math.sin(game.time * 9) > -0.2;
-      g.fillStyle = on ? '#ff5b35' : '#5a1d10'; g.fillRect(b.x - 1.2, b.z - 1.2, 2.4, 2.4);
-    }
-    g.restore();
-    // Site letters stay upright and slide along the edge when the site is out of range.
-    g.font = "800 18px 'Saira Condensed', sans-serif"; g.textAlign = 'center'; g.textBaseline = 'middle'; g.lineWidth = 3;
-    if (room?.mode === 'bomb') for (const [name, z] of Object.entries(def.sites)) {
-      const dx = ((z.x0 + z.x1) / 2 - live.x) * scale, dz = ((z.z0 + z.z1) / 2 - live.z) * scale, cos = Math.cos(live.yaw), sin = Math.sin(live.yaw);
-      const px = Math.max(12, Math.min(RADAR - 12, mid + dx * cos - dz * sin)), py = Math.max(12, Math.min(RADAR - 12, mid + dx * sin + dz * cos));
-      g.strokeStyle = '#0c1013'; g.strokeText(name, px, py); g.fillStyle = '#ff8a6b'; g.fillText(name, px, py);
-    }
-    // You: a fixed arrow in the middle.
-    g.fillStyle = '#ebe8dc'; g.strokeStyle = '#0c1013'; g.lineWidth = 1.5;
-    g.beginPath(); g.moveTo(mid, mid - 7); g.lineTo(mid + 5, mid + 5); g.lineTo(mid, mid + 2); g.lineTo(mid - 5, mid + 5); g.closePath(); g.fill(); g.stroke();
-  });
-  return (
-    <div className="absolute top-5 left-5">
-      <canvas ref={ref} style={{ width: RADAR, height: RADAR }} className="border border-bone/25" />
-      <p className="hudtext mt-1.5 h-5 text-sm font-medium">{area}</p>
-    </div>
-  );
-}
+/* ---------------- Top of the screen ---------------- */
 
 function Pips({ players, team }: { players: RosterEntry[]; team: Team }) {
   const list = players.filter((p) => p.team === team && p.deployed);
@@ -138,46 +40,99 @@ function Pips({ players, team }: { players: RosterEntry[]; team: Team }) {
   );
 }
 
-function TopBar() {
-  const room = useApp((s) => s.room)!, myIdx = useApp((s) => s.myIdx);
-  const { phase, seconds, bomb } = useHud();
+function Timer() {
+  const { phase, seconds, bomb } = usePart('phase', 'seconds', 'bomb');
   const planted = phase === Phase.Planted && bomb === BombState.Planted;
-  const middle = (
+  return (
     <p className={cx('nums w-28 text-center font-cond text-4xl leading-none font-bold', phase === Phase.Live && seconds >= 0 && seconds <= 10 && 'text-strike')} data-testid="timer">
       {planted ? <span className="animate-alarm text-2xl text-strike">Armed</span> : phase === Phase.Warmup ? <span className="text-2xl">Warm-up</span> : clock(seconds) || '–'}
     </p>
   );
-  const status = phase === Phase.Warmup ? (room.mode === 'bomb' ? `Waiting for the other team. Room code ${room.code}` : `Waiting for another player. Room code ${room.code}`)
-    : phase === Phase.Countdown ? 'Match starts soon' : phase === Phase.Freeze ? 'Get ready' : '';
-  if (room.mode === 'deathmatch') {
-    const order = [...room.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths), top = order[0], mine = order.findIndex((p) => p.idx === myIdx);
-    return (
-      <div className="absolute top-5 left-1/2 -translate-x-1/2 text-center">
-        <div className="flex items-center gap-5 bg-ink/75 px-5 py-2.5">
-          <p className="w-36 truncate text-right"><span className="text-mute">Leader </span>{top?.name}</p>
-          <p className="nums font-cond text-3xl font-bold">{top?.kills ?? 0}</p>{middle}
-          <p className="nums font-cond text-3xl font-bold text-strike" data-testid="my-kills">{order[mine]?.kills ?? 0}</p>
-          <p className="w-36 text-left"><span className="text-mute">You are </span>{mine + 1} of {order.length}</p>
-        </div>
-        {status && <p className="hudtext mt-2 text-sm">{status}</p>}
-      </div>
-    );
-  }
-  const score = (team: 'attackers' | 'defenders', n: number) => <p data-testid={`score-${team}`} className={cx('nums w-14 text-center font-cond text-4xl leading-none font-bold', TEAM_TEXT[team])}>{n}</p>;
+}
+
+/** What everybody is waiting for, under the clock. */
+function waitingFor(phase: Phase, room: RoomState): string {
+  if (phase === Phase.Countdown) return 'Match starts soon';
+  if (phase === Phase.Freeze) return room.mode === 'impostor' ? 'Spread out. Roles are dealt when the clock runs out' : 'Get ready';
+  if (phase !== Phase.Warmup) return '';
+  const here = room.players.filter((p) => p.deployed && p.connected).length;
+  const what = isTeamMode(room.mode) ? 'the other team' : room.mode === 'impostor' ? `more players, ${here} of ${IMPOSTOR.minPlayers} are here` : 'another player';
+  return `Waiting for ${what}. Room code ${room.code}`;
+}
+
+/** Hotspot: where the zone is, who holds it and when it moves. */
+function ZonePanel({ team }: { team: Team }) {
+  const { zoneName, zoneHolder, zoneMoves, inZone, phase, scoped } = usePart('zoneName', 'zoneHolder', 'zoneMoves', 'inZone', 'phase', 'scoped');
+  // Through a scope it would cover the top of the picture. The mark in the world is still there.
+  if (!zoneName || phase !== Phase.Live || scoped) return null;
+  const mine = zoneHolder === team;
+  const who = zoneHolder === 'none' ? 'Empty' : zoneHolder === 'contested' ? 'Contested' : mine ? 'Your team holds it' : 'The enemy holds it';
+  const color = HOLDER_COLOR[zoneHolder];
   return (
-    <div className="absolute top-5 left-1/2 -translate-x-1/2 text-center">
-      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 bg-ink/75 px-4 py-2.5">
-        <div className="flex items-center justify-end gap-2"><Pips players={room.players} team="attackers" />{score('attackers', room.scoreAttackers)}</div>
-        {middle}
-        <div className="flex items-center gap-2">{score('defenders', room.scoreDefenders)}<Pips players={room.players} team="defenders" /></div>
-      </div>
-      {status && <p className="hudtext mt-2 text-sm">{status}</p>}
+    <div className={cx('mx-auto mt-1.5 flex h-9 w-max items-center gap-2.5 bg-ink/75 pr-3 pl-2.5 text-sm', inZone && 'outline-2 -outline-offset-2 outline-bone')} data-testid="zone">
+      <span style={{ color }} className={cx(zoneHolder === 'contested' && 'animate-alarm')}><Icon id="hotspot" className="block size-5" /></span>
+      <span className="font-cond text-xl leading-none font-bold">{zoneName}</span>
+      <span className="font-medium" style={{ color }}>{who}</span>
+      <span className={cx('nums', zoneMoves <= 10 ? 'font-semibold text-strike' : 'text-mute')}>Moves in {clock(zoneMoves)}</span>
+      {inZone && <span className="bg-bone px-1.5 font-cond text-base leading-tight font-bold text-ink">You are inside</span>}
     </div>
   );
 }
 
-export function WeaponMark({ w, className }: { w: FeedItem['weapon']; className?: string }) {
-  return w === 'bomb' || w === 'fall' ? <span className="text-mute">{w === 'bomb' ? 'charge' : 'fall'}</span> : <WeaponArt id={w} className={className} />;
+function TopBar() {
+  const room = useApp((s) => s.room)!, myIdx = useApp((s) => s.myIdx), phase = useHud((s) => s.phase);
+  const { mode, players } = room, self = players.find((p) => p.idx === myIdx), team = self?.team ?? 'none';
+  const status = waitingFor(phase, room), bar = 'items-center bg-ink/75 px-4 py-2.5';
+  let middle: ReactNode;
+  if (mode === 'deathmatch') {
+    const order = ranked(mode, players), top = order[0], mine = order.findIndex((p) => p.idx === myIdx);
+    middle = (
+      <div className={cx('flex gap-5', bar)}>
+        <p className="w-36 truncate text-right"><span className="text-mute">Leader </span>{top?.name}</p>
+        <p className="nums font-cond text-3xl font-bold">{top?.kills ?? 0}</p><Timer />
+        <p className="nums font-cond text-3xl font-bold text-strike" data-testid="my-kills">{self?.kills ?? 0}</p>
+        <p className="w-36 text-left"><span className="text-mute">You are </span>{mine + 1} of {order.length}</p>
+      </div>
+    );
+  } else if (mode === 'impostor') {
+    middle = (
+      <div className={cx('flex gap-5', bar)}>
+        <p className="nums w-32 text-right">{room.round > 0 ? <><span className="text-mute">Round </span>{room.round} of {room.goal}</> : <span className="text-mute">{room.goal} rounds</span>}</p>
+        <Timer />
+        <p className="nums w-32 text-left" data-testid="my-points"><span className="text-mute">Your points </span>{self?.score ?? 0}</p>
+      </div>
+    );
+  } else {
+    const side = (t: 'attackers' | 'defenders', n: number) => (
+      <div className={cx('flex items-center gap-3', t === 'attackers' && 'flex-row-reverse')}>
+        <div className={cx('min-w-14 text-center', mode === 'hotspot' && 'w-24')}>
+          <p data-testid={`score-${t}`} className={cx('nums font-cond text-4xl leading-none font-bold', TEAM_TEXT[t])}>{n}</p>
+          {mode === 'hotspot' && <div className={cx('mt-1.5 flex h-1 bg-bone/20', t === 'attackers' && 'justify-end')}><div className={t === 'attackers' ? 'bg-atk' : 'bg-def'} style={{ width: `${Math.min(100, (n / room.goal) * 100)}%` }} /></div>}
+          {team !== 'none' && <p className={cx('mt-1 text-xs leading-none', team !== t && 'text-mute')}>{team === t ? 'Your team' : 'Enemy'}</p>}
+        </div>
+        {mode === 'bomb' && <Pips players={players} team={t} />}
+      </div>
+    );
+    middle = <div className={cx('grid grid-cols-[1fr_auto_1fr] gap-3', bar)}>{side('attackers', room.scoreAttackers)}<Timer />{side('defenders', room.scoreDefenders)}</div>;
+  }
+  return (
+    <div className="hudblock absolute top-5 left-1/2 -translate-x-1/2 text-center">
+      {middle}
+      {mode === 'hotspot' && <ZonePanel team={team} />}
+      {status && <p className="hudtext mt-2 text-sm whitespace-nowrap">{status}</p>}
+    </div>
+  );
+}
+
+/** Kills that no gun made. */
+const CAUSE_ICON = { frag: ['frag', 'Frag grenade'], fire: ['ember', 'Fire'], airstrike: ['airstrike', 'Airstrike'] } as const satisfies Partial<Record<FeedItem['weapon'], [IconId, string]>>;
+
+export function WeaponMark({ w, big }: { w: FeedItem['weapon']; big?: boolean }) {
+  if (w === 'frag' || w === 'fire' || w === 'airstrike') { const [id, label] = CAUSE_ICON[w]; return <Icon id={id} label={label} className={cx('text-strike', big ? 'size-7' : 'size-4.5')} />; }
+  if (w === 'bomb' || w === 'fall') return <span className="text-mute">{w === 'bomb' ? 'charge' : 'fall'}</span>;
+  // A body that somebody found: the feed says who it was, not what happened.
+  if (w === 'unknown') return <Icon id="body" className="size-5 text-mute" label="Body found" />;
+  return <WeaponArt id={w} className={big ? 'h-6 w-auto max-w-28' : 'h-3.5 w-auto max-w-16'} />;
 }
 
 export function HeadIcon() {
@@ -187,11 +142,11 @@ export function HeadIcon() {
 function Feed() {
   const feed = useHud((s) => s.feed);
   return (
-    <ul className="absolute top-24 right-5 grid justify-items-end gap-1" data-testid="feed">
+    <ul className="hudblock absolute top-5 right-5 grid justify-items-end gap-1" data-testid="feed">
       {feed.map((f) => (
         <li key={f.id} className={cx('flex h-8 animate-fade items-center gap-2.5 bg-ink/75 px-3 text-sm font-medium', f.mine && 'outline outline-strike/80')}>
           {f.killer && f.killer !== f.victim && <span className={TEAM_TEXT[f.killerTeam]}>{f.killer}{f.assist && <span className="text-mute"> + {f.assist}</span>}</span>}
-          <WeaponMark w={f.weapon} className="h-3.5 w-auto max-w-16" />
+          <WeaponMark w={f.weapon} />
           {f.head && <HeadIcon />}
           <span className={TEAM_TEXT[f.victimTeam]}>{f.victim}</span>
         </li>
@@ -200,43 +155,84 @@ function Feed() {
   );
 }
 
-function Vitals() {
-  const { hp, armor, shielded } = useHud();
-  const low = hp <= 30;
+/* ---------------- Bottom left: who you are and how you are ---------------- */
+
+/** Impostor: the role in words, in a colour and in a shape, so it can be read without any one of them. */
+function RoleBadge() {
+  const { role, mates } = usePart('role', 'mates');
+  const mine = PLAYER_COLORS[useApp((s) => s.myIdx)];
+  if (!role) return null;
+  const hint: Record<Role, string> = { innocent: 'Find out who is not', detective: 'Inspect bodies for clues', impostor: mates ? `With ${mates.split(/,\s*/).join(' and ')}` : 'You work alone' };
   return (
-    <div className="absolute bottom-6 left-6 bg-ink/75 px-5 py-3">
-      <div className="flex items-end gap-6">
-        <div className="w-32">
-          <p className="text-xs text-mute">Health</p>
-          <p className={cx('nums font-cond text-5xl leading-none font-bold', low && 'text-bad')} data-testid="hp">{hp}</p>
-          <div className="mt-2 h-1.5 bg-bone/15"><div className={cx('h-full transition-[width] duration-150', low ? 'bg-bad' : 'bg-bone')} style={{ width: `${hp}%` }} /></div>
-        </div>
-        <div className="w-20">
-          <p className="text-xs text-mute">Armor</p>
-          <p className="nums font-cond text-3xl leading-none font-bold">{armor}</p>
-          <div className="mt-2 h-1.5 bg-bone/15"><div className="h-full bg-def transition-[width] duration-150" style={{ width: `${armor}%` }} /></div>
-        </div>
+    <div className={cx('flex w-0 min-w-full items-center gap-3 px-4 py-2 text-ink', ROLE_FILL[role])} data-testid="role" data-role={role}>
+      <Icon id={role} className="size-9" />
+      <div className="min-w-0 flex-1">
+        <p className="font-cond text-2xl leading-none font-extrabold">{ROLE_NAME[role]}</p>
+        <p className="mt-0.5 truncate text-xs font-semibold">{hint[role]}</p>
       </div>
-      {shielded && <p className="mt-2 text-sm text-def">Spawn protection</p>}
+      {mine && <span className="flex items-center gap-1.5 self-start text-xs font-semibold">You<span className="size-3.5 rounded-full border-2 border-bone outline-2 outline-ink" style={{ background: mine.hex }} title={mine.name} /></span>}
     </div>
   );
 }
 
-function Ammo() {
-  const { slot, primary, mag, reserve, reload, carrying } = useHud();
-  const slots: WeaponId[] = [primary, 'pistol', 'knife'], held = slots[slot]!, def = WEAPONS[held], low = mag >= 0 && mag <= Math.ceil(def.mag * 0.25);
+const AEGIS_BLUE = ABILITIES.aegis.color;
+
+function Vitals() {
+  const { hp, armor, shielded, overshield } = usePart('hp', 'armor', 'shielded', 'overshield');
+  const low = hp <= 30;
   return (
-    <div className="absolute right-6 bottom-6 flex flex-col items-end gap-2">
+    <div className="hudblock absolute bottom-6 left-6">
+      <RoleBadge />
+      <div className="bg-ink/75 px-5 py-3" style={overshield > 0 ? { boxShadow: `inset 0 0 0 2px ${AEGIS_BLUE}` } : undefined}>
+        <div className="flex items-end gap-6">
+          <div className="w-32">
+            <p className="text-xs text-mute">Health</p>
+            <p className={cx('nums font-cond text-5xl leading-none font-bold', low && 'text-bad')} data-testid="hp">{hp}</p>
+            <div className="mt-2 h-1.5 bg-bone/15"><div className={cx('h-full transition-[width] duration-150', low ? 'bg-bad' : 'bg-bone')} style={{ width: `${hp}%` }} /></div>
+          </div>
+          <div className="w-20">
+            <p className="text-xs text-mute">Armor</p>
+            <p className="nums font-cond text-3xl leading-none font-bold">{armor}</p>
+            <div className="mt-2 h-1.5 bg-bone/15"><div className="h-full bg-def transition-[width] duration-150" style={{ width: `${armor}%` }} /></div>
+          </div>
+          {overshield > 0 && (
+            <div className="w-20" style={{ color: AEGIS_BLUE }} data-testid="overshield">
+              <p className="flex items-center gap-1 text-xs"><Icon id="aegis" className="size-3.5" />Shield</p>
+              <p className="nums font-cond text-3xl leading-none font-bold">{overshield}</p>
+              <div className="mt-2 h-1.5 bg-bone/15"><div className="h-full bg-current transition-[width] duration-150" style={{ width: `${Math.min(100, (overshield / AEGIS.shield) * 100)}%` }} /></div>
+            </div>
+          )}
+        </div>
+        {shielded && overshield === 0 && <p className="mt-2 text-sm text-def">Spawn protection</p>}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Bottom right: the weapon ---------------- */
+
+/** A key next to the thing it brings out. */
+function Hint({ a, className }: { a: ActionId; className?: string }) {
+  const label = useKey(a);
+  return <span className={cx('nums truncate font-cond text-sm leading-none font-semibold', className)}>{label === '–' ? '' : label}</span>;
+}
+
+function Ammo() {
+  const { slot, primary, secondary, mag, reserve, reload, carrying } = usePart('slot', 'primary', 'secondary', 'mag', 'reserve', 'reload', 'carrying');
+  const slots: (WeaponId | null)[] = [primary, secondary, 'knife'], def = WEAPONS[slots[slot] ?? 'knife'], low = mag >= 0 && mag <= Math.ceil(def.mag * 0.25);
+  return (
+    <div className="hudblock absolute right-6 bottom-6 flex flex-col items-end gap-2">
       {carrying && <p className="bg-strike px-3 py-1 font-cond text-lg font-bold text-ink">You carry the charge</p>}
-      <div className="flex items-end gap-6 bg-ink/75 px-5 py-3">
+      <div className="flex items-end gap-5 bg-ink/75 px-5 py-3">
         <ol className="grid justify-items-end gap-1.5">
           {slots.map((id, i) => (
-            <li key={id} className={cx('flex h-5 items-center gap-2.5 transition-opacity', i !== slot && 'opacity-40')}>
-              <WeaponArt id={id} className="h-4 w-20 object-right" /><span className="nums w-2 text-xs">{i + 1}</span>
+            <li key={i} className={cx('flex h-5 items-center gap-2.5 transition-opacity', i !== slot && (id ? 'opacity-45' : 'opacity-30'))}>
+              {id ? <WeaponArt id={id} className="h-4 w-20 object-right" /> : <span className="w-20 text-right text-xs">Empty</span>}
+              <Hint a={(['slot1', 'slot2', 'slot3'] as const)[i]!} className="max-w-14 min-w-2" />
             </li>
           ))}
         </ol>
-        <div className="w-40 text-right">
+        <div className="w-36 text-right">
           <p className="truncate text-xs text-mute">{def.name}</p>
           {mag >= 0 ? (
             <p className="nums font-cond leading-none font-bold"><span className={cx('text-5xl', low && 'text-bad')} data-testid="mag">{mag}</span><span className="ml-1.5 text-2xl text-mute">/ {reserve}</span></p>
@@ -248,20 +244,131 @@ function Ammo() {
   );
 }
 
-/** Contextual line under the crosshair: plant, defuse, reload. */
-function Prompt() {
-  const { action, progress, actor, mag, reserve, reload, notice } = useHud();
-  const myIdx = useApp((s) => s.myIdx);
-  const working = actor === myIdx && progress > 0;
+/* ---------------- Bottom centre: grenades, ability, power, breath ---------------- */
+
+/** The key that uses a slot, sitting on its lower edge. */
+function Cap({ a, faint }: { a: ActionId; faint?: boolean }) {
+  const label = useKey(a);
   return (
-    <div className="absolute top-[62%] left-1/2 grid -translate-x-1/2 justify-items-center gap-2 text-center">
+    <kbd className={cx('absolute -bottom-2.5 left-1/2 max-w-[calc(100%+0.75rem)] min-w-5 -translate-x-1/2 truncate rounded-sm px-1 text-center font-cond text-sm leading-5 font-bold', label === '–' ? 'bg-bad text-ink' : faint ? 'bg-line text-bone' : 'bg-bone text-ink')}>
+      {label === '–' ? 'no key' : label}
+    </kbd>
+  );
+}
+
+const Caption = ({ children, style, className }: { children: ReactNode; style?: CSSProperties; className?: string }) => <p className={cx('hudtext mb-1 text-center font-cond text-sm leading-tight font-semibold whitespace-nowrap', className)} style={style}>{children}</p>;
+
+function Grenades() {
+  const { nades, nade } = usePart('nades', 'nade');
+  const left = nades.split(',').map(Number), stock = [0, 1, 2].map((i) => (nade + i) % 3).filter((i) => left[i]! > 0);
+  // The one the next press throws, and the one the change key goes to.
+  const now = stock[0], next = stock[1];
+  return (
+    <div data-testid="nades">
+      <Caption className={now === undefined ? 'text-mute' : ''}>{now === undefined ? 'No grenades' : NADES[NADE_ORDER[now]!].name}</Caption>
+      <div className="flex gap-1.5">
+        {NADE_ORDER.map((id, i) => (
+          <div key={id} className={cx('relative grid size-12 place-items-center bg-ink/75', i === now && 'outline-2 -outline-offset-2 outline-bone', !left[i] ? 'text-bone/30' : i === now ? 'text-bone' : 'text-bone/70')} data-testid={`nade-${id}`} data-selected={i === now || undefined}>
+            <Icon id={id} label={`${NADES[id].name}: ${left[i]}`} className="size-6.5" />
+            {left[i]! > 0 && <span className="nums absolute top-0.5 right-1 font-cond text-sm leading-none font-bold">{left[i]}</span>}
+            {i === now && <Cap a="nade" />}{i === next && <Cap a="nadeNext" faint />}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Three kills fill it. While it waits to be used it glows in its own colour, and while it runs the square empties. */
+function Ability() {
+  const { ability, boost, charges, abilityLeft } = usePart('ability', 'boost', 'charges', 'abilityLeft');
+  const def = ABILITIES[ability], running = abilityLeft > 0, ready = !running && (boost >= STREAK_KILLS || charges > 0);
+  const look: CSSProperties = ready ? { background: def.color } : running ? { boxShadow: `inset 0 0 0 2px ${def.color}` } : {};
+  return (
+    <div className="grid justify-items-center" data-testid="ability" data-state={running ? 'running' : ready ? 'ready' : 'charging'}>
+      <Caption className={ready || running ? '' : 'text-mute'} style={ready || running ? { color: def.color } : undefined}>
+        {ready ? (charges > 0 ? `${def.name}, ${charges} left` : `${def.name} ready`) : def.name}
+      </Caption>
+      <div className={cx('relative grid size-16 place-items-center overflow-visible', ready ? 'animate-ready text-ink' : 'bg-ink/75')}
+        style={{ ...look, '--glow': def.color } as CSSProperties}>
+        {running && <span className="absolute inset-x-0 bottom-0 opacity-35 transition-[height] duration-300 ease-linear" style={{ height: `${Math.min(100, (abilityLeft / def.seconds) * 100)}%`, background: def.color }} />}
+        <span className="absolute inset-x-1.5 top-1.5 flex gap-1" role="img" aria-label={`${Math.min(boost, STREAK_KILLS)} of ${STREAK_KILLS} kills`}>
+          {Array.from({ length: STREAK_KILLS }, (_, i) => <span key={i} className="h-1.5 flex-1" style={{ background: i < boost ? (ready ? '#0c1013' : def.color) : ready ? 'rgb(12 16 19 / 0.25)' : 'rgb(235 232 220 / 0.25)' }} />)}
+        </span>
+        {running ? <span className="nums relative mt-1 font-cond text-3xl leading-none font-extrabold">{Math.ceil(abilityLeft)}</span>
+          : <span className="relative mt-1.5" style={ready ? undefined : { color: def.color, opacity: boost > 0 ? 0.8 : 0.5 }}><Icon id={ability} className="block size-8" /></span>}
+        {!running && <Cap a="ability" faint={!ready} />}
+      </div>
+    </div>
+  );
+}
+
+function Power() {
+  const { power, powerN } = usePart('power', 'powerN');
+  if (!power || powerN <= 0) return null;
+  const def = POWERS[power];
+  return (
+    <div key={power} className="grid animate-rise justify-items-center" data-testid="power">
+      <Caption style={{ color: def.color }}>{def.name}</Caption>
+      <div className="relative grid size-16 place-items-center bg-ink/75" style={{ color: def.color, boxShadow: `inset 0 0 0 2px ${def.color}` }}>
+        <Icon id={power} className="size-8" />
+        <span className="nums absolute top-1 right-1.5 font-cond text-base leading-none font-bold text-bone" aria-label={`${powerN} uses left`}>{powerN}</span>
+        <Cap a="power" />
+      </div>
+    </div>
+  );
+}
+
+/** Only while there is something to say: a rested player sees nothing. */
+function Stamina() {
+  const { stamina, winded } = usePart('stamina', 'winded');
+  const on = stamina < 0.995;
+  return (
+    <div className={cx('mx-auto mb-2.5 flex h-4 w-60 items-center gap-2 transition-opacity duration-300', on ? 'opacity-100' : 'opacity-0')} data-testid="stamina" data-on={on || undefined} aria-hidden={!on}>
+      <Icon id="sprint" className={cx('size-3.5', winded && 'text-bad')} />
+      <div className="h-2 flex-1 bg-ink/75 p-0.5"><div className={cx('h-full', winded ? 'animate-alarm bg-bad' : stamina < 0.3 ? 'bg-atk' : 'bg-bone')} style={{ width: `${stamina * 100}%` }} /></div>
+    </div>
+  );
+}
+
+function Kit() {
+  return (
+    <div className="hudblock absolute bottom-6 left-1/2 -translate-x-1/2 pb-1">
+      <Stamina />
+      <div className="flex items-end justify-center gap-5"><Grenades /><Ability /><Power /></div>
+    </div>
+  );
+}
+
+/* ---------------- Around the crosshair ---------------- */
+
+/** Whoever is under the crosshair. The dot carries the colour, so a dark one is still readable. */
+function TargetName() {
+  const target = useHud((s) => s.target);
+  if (!target) return null;
+  return (
+    <p className="hudblock absolute top-[calc(50%+2.6rem)] left-1/2 flex -translate-x-1/2 items-center gap-2 bg-ink/60 px-2 py-0.5 whitespace-nowrap" data-testid="target">
+      <span className="size-3 rounded-full border border-bone/70" style={{ background: target.color }} /><span className="font-semibold">{target.name}</span>
+      {target.tag && <span className="text-sm text-mute">{target.tag}</span>}
+    </p>
+  );
+}
+
+/** Contextual line under the crosshair: plant, defuse, pick up, reload. */
+function Prompt() {
+  const { action, progress, actor, interact, mag, reserve, reload, notice } = usePart('action', 'progress', 'actor', 'interact', 'mag', 'reserve', 'reload', 'notice');
+  const myIdx = useApp((s) => s.myIdx);
+  const working = actor === myIdx && progress > 0, line = 'hudtext flex items-center text-lg whitespace-pre';
+  return (
+    <div className="hudblock absolute top-[62%] left-1/2 grid -translate-x-1/2 justify-items-center gap-2 text-center" data-testid="prompt">
       {working ? (
         <div className="w-64 bg-ink/80 px-4 py-3">
-          <p className="mb-2 font-medium">{action === 'defuse' ? 'Defusing' : 'Planting'}. Keep holding E</p>
+          <p className="mb-2 font-medium">{action === 'defuse' ? 'Defusing' : 'Planting'}. Keep holding <Key a="use" /></p>
           <div className="h-2 bg-bone/15"><div className="h-full bg-strike" style={{ width: `${progress * 100}%` }} /></div>
         </div>
-      ) : action ? <p className="hudtext text-lg">Hold <kbd className="bg-bone px-1.5 font-cond font-bold text-ink [text-shadow:none]">E</kbd> to {action === 'plant' ? 'plant the charge' : 'defuse the charge'}</p>
-        : mag === 0 && reload === 0 ? <p className="hudtext text-lg">{reserve > 0 ? <>Press <kbd className="bg-bone px-1.5 font-cond font-bold text-ink [text-shadow:none]">R</kbd> to reload</> : 'Out of ammunition. Switch weapon'}</p> : null}
+      ) : action ? <p className={line}>Hold <Key a="use" /> to {action === 'plant' ? 'plant the charge' : 'defuse the charge'}</p>
+        : interact ? <p className={line}><Icon id={interact.kind} className="mr-2 size-5 text-supply drop-shadow-[0_1px_1px_rgb(0_0_0/0.8)]" />Press <Key a="use" /> to {interact.label}</p>
+          : mag === 0 && reload === 0 ? <p className={line}>{reserve > 0 ? <>Press <Key a="reload" /> to reload</> : 'Out of ammunition. Switch weapon'}</p> : null}
       {notice && <p className="hudtext animate-fade">{notice}</p>}
     </div>
   );
@@ -271,7 +378,7 @@ function BannerView() {
   const b = useHud((s) => s.banner);
   if (!b) return null;
   return (
-    <div key={b.id} role="status" className="absolute top-[19%] left-1/2 w-max max-w-[90vw] -translate-x-1/2">
+    <div key={b.id} role="status" className="hudblock absolute top-[21%] left-1/2 w-max max-w-[90vw] -translate-x-1/2">
       <div className="animate-banner bg-ink/75 px-10 py-4 text-center">
         <p className={cx('font-cond text-5xl font-extrabold', TEAM_TEXT[b.tone])}>{b.title}</p>
         {b.sub && <p className="mt-1.5 text-lg">{b.sub}</p>}
@@ -281,28 +388,45 @@ function BannerView() {
 }
 
 function Death() {
-  const { death, respawn, spectating, phase } = useHud();
-  const mode = useApp((s) => s.room?.mode);
+  const { death, respawn, spectating, phase } = usePart('death', 'respawn', 'spectating', 'phase');
+  const mode = useApp((s) => s.room?.mode) ?? 'bomb', own = me()?.name;
+  const cause = !death ? null
+    : death.weapon === 'bomb' ? 'Killed by the explosion'
+      : !death.by ? (death.weapon === 'fall' ? 'You fell' : 'You died')
+        : death.by === own ? { frag: 'Killed by your own grenade', fire: 'Burned by your own fire', airstrike: 'Killed by your own airstrike' }[death.weapon as string] ?? 'You died' : null;
   return (
-    <div className="absolute bottom-[14%] left-1/2 w-max max-w-[90vw] -translate-x-1/2 animate-rise bg-ink/80 px-8 py-5 text-center" data-testid="death">
+    <div className="hudblock absolute bottom-[14%] left-1/2 w-max max-w-[90vw] -translate-x-1/2 animate-rise bg-ink/80 px-8 py-5 text-center" data-testid="death">
       {death && (
         <div className="flex items-center justify-center gap-3 font-cond text-3xl font-bold">
-          {death.weapon === 'bomb' ? <span>Killed by the explosion</span> : !death.by ? <span>You fell</span> : (
-            <><span>Killed by <span className={TEAM_TEXT[death.team]}>{death.by}</span></span><WeaponMark w={death.weapon} className="h-6 w-auto max-w-28" />{death.head && <HeadIcon />}</>
-          )}
+          {cause ? <span>{cause}</span> : <><span>Killed by <span className={TEAM_TEXT[death.team]}>{death.by}</span></span><WeaponMark w={death.weapon} big />{death.head && <HeadIcon />}</>}
         </div>
       )}
       <p className={cx('text-mute', death && 'mt-2')}>
-        {mode === 'deathmatch' ? (respawn > 0 ? `Back in ${respawn}` : 'Respawning')
-          : spectating ? `Watching ${spectating}. Click for the next teammate.` : phase === Phase.RoundEnd ? 'Next round is about to start' : 'You are back next round'}
+        {!isRoundMode(mode) || phase === Phase.Warmup || phase === Phase.Countdown ? (respawn > 0 ? `Back in ${respawn}` : 'Respawning')
+          : spectating ? <>Watching {spectating}. <Key a="fire" /> for the next {isTeamMode(mode) ? 'teammate' : 'player'}</> : phase === Phase.RoundEnd ? 'Next round is about to start' : 'You are back next round'}
       </p>
     </div>
   );
 }
 
+const BLACK = 'bg-[radial-gradient(circle_at_center,transparent_0,transparent_calc(43vh-2px),#000_43vh)]';
+
+/** The long rifle has a fine cross; the marksman rifle a wide, clear picture with a chevron and marks for distance. */
 function Scope() {
+  const id = useHud((s) => (s.slot === 0 ? s.primary : s.secondary));
+  if (id === 'dmr') return (
+    <div className={cx('absolute inset-0', BLACK)} data-testid="scope-dmr">
+      <svg viewBox="-50 -50 100 100" className="absolute top-1/2 left-1/2 h-[86vh] w-[86vh] -translate-x-1/2 -translate-y-1/2">
+        <circle r="49.2" fill="none" stroke="#000" strokeOpacity="0.55" strokeWidth="1.6" />
+        <path d="M-49 0H-13M13 0H49M0 49V16" stroke="#000" strokeWidth="0.55" />
+        <path d="M-49 0H-30M30 0H49M0 49V34" stroke="#000" strokeWidth="1.5" />
+        <path d="M-3.4 6.2h6.8M-2.6 10h5.2M-1.8 13.4h3.6" stroke="#000" strokeWidth="0.5" />
+        <path d="M-2.7 3.1 0 0l2.7 3.1" fill="none" stroke="#000" strokeWidth="1.5" strokeOpacity="0.55" /><path d="M-2.7 3.1 0 0l2.7 3.1" fill="none" stroke="#ff5b35" strokeWidth="0.8" />
+      </svg>
+    </div>
+  );
   return (
-    <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,transparent_0,transparent_calc(43vh-2px),#000_43vh)]">
+    <div className={cx('absolute inset-0', BLACK)} data-testid="scope">
       <div className="absolute top-[7vh] left-1/2 h-[86vh] w-px bg-black" /><div className="absolute top-1/2 left-1/2 h-px w-[86vh] -translate-x-1/2 bg-black" />
       <div className="absolute top-1/2 left-1/2 h-[3px] w-[24vh] -translate-x-[43vh] -translate-y-px bg-black" /><div className="absolute top-1/2 left-1/2 h-[3px] w-[24vh] translate-x-[19vh] -translate-y-px bg-black" />
       <div className="absolute top-1/2 left-1/2 h-[24vh] w-[3px] -translate-x-px translate-y-[19vh] bg-black" />
@@ -312,28 +436,34 @@ function Scope() {
 }
 
 function Stats() {
-  const { fps, ping } = useHud();
-  return <p className="nums hudtext absolute top-[13.5rem] left-5 text-sm">{fps} fps, {ping} ms</p>;
+  const { fps, ping } = usePart('fps', 'ping');
+  return <p className="nums hudtext hudblock absolute top-[14.2rem] left-5 text-sm">{fps} fps, {ping} ms</p>;
 }
 
 export function Hud() {
-  const alive = useHud((s) => s.alive), scoped = useHud((s) => s.scoped), result = useHud((s) => s.result);
-  const actor = useHud((s) => (s.actor !== 255 && s.progress > 0 ? s.actor : 255)), bomb = useHud((s) => s.bomb);
-  const { room, myIdx } = useApp();
+  const { alive, scoped, result, bomb, scoreboard } = usePart('alive', 'scoped', 'result', 'bomb', 'scoreboard');
+  const actor = useHud((s) => (s.actor !== 255 && s.progress > 0 ? s.actor : 255));
+  const room = useApp((s) => s.room), myIdx = useApp((s) => s.myIdx);
   const stats = useSettings((s) => s.showStats);
   if (!room || result) return null;
   const mine = room.players.find((p) => p.idx === myIdx)?.team;
   return (
     <div className="pointer-events-none fixed inset-0 z-10 select-none" data-testid="hud">
       {scoped && <Scope />}
+      <Veil />
       <Reticle />
-      <Radar />
-      {stats && <Stats />}
-      <TopBar />
-      <Feed />
-      <BannerView />
-      {alive ? <><Vitals /><Ammo /><Prompt /></> : <Death />}
-      {actor !== 255 && actor !== myIdx && mine === 'defenders' && bomb === BombState.Planted && <p className="hudtext absolute bottom-[34%] left-1/2 -translate-x-1/2">{nameOf(actor)} is defusing</p>}
+      {/* The scoreboard takes the whole screen and says all of this itself. */}
+      {!scoreboard && (
+        <>
+          <Radar />
+          {stats && <Stats />}
+          <TopBar />
+          <Feed />
+          <BannerView />
+          {alive ? <><Vitals /><Kit /><Ammo /><TargetName /><Prompt /></> : <Death />}
+          {actor !== 255 && actor !== myIdx && mine === 'defenders' && bomb === BombState.Planted && <p className="hudtext absolute bottom-[34%] left-1/2 -translate-x-1/2">{nameOf(actor)} is defusing</p>}
+        </>
+      )}
     </div>
   );
 }

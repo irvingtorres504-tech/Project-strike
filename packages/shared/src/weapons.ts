@@ -1,10 +1,15 @@
 /** Original weapon arsenal. Every number that affects gameplay lives here. */
 
-export type WeaponId = 'rifle' | 'smg' | 'sniper' | 'shotgun' | 'pistol' | 'knife';
-export type PrimaryId = Extract<WeaponId, 'rifle' | 'smg' | 'sniper' | 'shotgun'>;
+export type WeaponId = 'rifle' | 'carbine' | 'smg' | 'dmr' | 'sniper' | 'shotgun' | 'lmg' | 'pistol' | 'autopistol' | 'revolver' | 'knife';
+export type PrimaryId = Extract<WeaponId, 'rifle' | 'carbine' | 'smg' | 'dmr' | 'sniper' | 'shotgun' | 'lmg'>;
+export type SecondaryId = Extract<WeaponId, 'pistol' | 'autopistol' | 'revolver'>;
+/** Anything that can lie on the ground and be picked up. */
+export type GunId = PrimaryId | SecondaryId;
 
-export const WEAPON_ORDER: WeaponId[] = ['rifle', 'smg', 'sniper', 'shotgun', 'pistol', 'knife'];
-export const PRIMARIES: PrimaryId[] = ['rifle', 'smg', 'sniper', 'shotgun'];
+/** Order is part of the wire format: at most sixteen fit. */
+export const WEAPON_ORDER: WeaponId[] = ['rifle', 'carbine', 'smg', 'dmr', 'sniper', 'shotgun', 'lmg', 'pistol', 'autopistol', 'revolver', 'knife'];
+export const PRIMARIES: PrimaryId[] = ['rifle', 'carbine', 'smg', 'dmr', 'sniper', 'shotgun', 'lmg'];
+export const SECONDARIES: SecondaryId[] = ['pistol', 'autopistol', 'revolver'];
 
 export interface WeaponDef {
   id: WeaponId;
@@ -38,6 +43,8 @@ export interface WeaponDef {
   recoil: { pitch: number; yaw: number; recover: number; pattern: [number, number][] };
   /** Aim-down-sights: field-of-view divider and time to reach it. */
   ads: { zoom: number; time: number; scope: boolean };
+  /** Suppressed: quiet, no muzzle flash, and firing does not show on the enemy radar. */
+  silent?: boolean;
 }
 
 const AR_PATTERN: [number, number][] = [
@@ -65,6 +72,20 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     recoil: { pitch: 0.0155, yaw: 0.0095, recover: 7.5, pattern: AR_PATTERN },
     ads: { zoom: 1.35, time: 0.2, scope: false },
   },
+  carbine: {
+    id: 'carbine',
+    name: 'Kestrel SD',
+    kind: 'Suppressed carbine',
+    blurb: 'Quiet and flashless. Firing it does not show you on the enemy radar.',
+    slot: 0, auto: true,
+    damage: 28, headMult: 4.3, legMult: 0.75, armorPen: 0.7, pellets: 1,
+    rpm: 660, mag: 25, reserve: 100, reloadTime: 2.2, perShell: false, drawTime: 0.6,
+    moveFactor: 0.94, range: 100, falloff: 0.93,
+    spread: { base: 0.0085, ads: 0.0024, move: 0.036, air: 0.11, perShot: 0.0018, max: 0.03 },
+    recoil: { pitch: 0.0118, yaw: 0.0082, recover: 8.2, pattern: AR_PATTERN },
+    ads: { zoom: 1.35, time: 0.18, scope: false },
+    silent: true,
+  },
   smg: {
     id: 'smg',
     name: 'Wasp-9',
@@ -77,6 +98,19 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     spread: { base: 0.012, ads: 0.0055, move: 0.018, air: 0.07, perShot: 0.0016, max: 0.036 },
     recoil: { pitch: 0.0085, yaw: 0.0075, recover: 9, pattern: SMG_PATTERN },
     ads: { zoom: 1.25, time: 0.14, scope: false },
+  },
+  dmr: {
+    id: 'dmr',
+    name: 'Longbow DMR',
+    kind: 'Marksman rifle',
+    blurb: 'Semi-automatic with a mid-range scope. Two to the chest, one to the head.',
+    slot: 0, auto: false,
+    damage: 58, headMult: 2.7, legMult: 0.75, armorPen: 0.88, pellets: 1,
+    rpm: 210, mag: 12, reserve: 48, reloadTime: 2.7, perShell: false, drawTime: 0.8,
+    moveFactor: 0.86, range: 160, falloff: 0.99,
+    spread: { base: 0.032, ads: 0.0007, move: 0.06, air: 0.14, perShot: 0.004, max: 0.05 },
+    recoil: { pitch: 0.027, yaw: 0.008, recover: 7, pattern: [[1, 0.3], [1, -0.4], [1, 0.45], [1, -0.25]] },
+    ads: { zoom: 2.6, time: 0.22, scope: true },
   },
   sniper: {
     id: 'sniper',
@@ -104,6 +138,19 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     recoil: { pitch: 0.045, yaw: 0.014, recover: 6, pattern: [[1, 0.3], [1, -0.4], [1, 0.1]] },
     ads: { zoom: 1.2, time: 0.2, scope: false },
   },
+  lmg: {
+    id: 'lmg',
+    name: 'Bastion 80',
+    kind: 'Light machine gun',
+    blurb: 'Eighty rounds without a pause. Heavy, slow to reload, steady when crouched.',
+    slot: 0, auto: true,
+    damage: 31, headMult: 4, legMult: 0.8, armorPen: 0.8, pellets: 1,
+    rpm: 700, mag: 80, reserve: 160, reloadTime: 4.6, perShell: false, drawTime: 1.1,
+    moveFactor: 0.76, range: 130, falloff: 0.97,
+    spread: { base: 0.015, ads: 0.0042, move: 0.06, air: 0.16, perShot: 0.0011, max: 0.03 },
+    recoil: { pitch: 0.0112, yaw: 0.0098, recover: 7, pattern: AR_PATTERN },
+    ads: { zoom: 1.3, time: 0.32, scope: false },
+  },
   pistol: {
     id: 'pistol',
     name: 'Talon P2',
@@ -116,6 +163,32 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     spread: { base: 0.0065, ads: 0.0028, move: 0.02, air: 0.08, perShot: 0.007, max: 0.045 },
     recoil: { pitch: 0.019, yaw: 0.007, recover: 9, pattern: [[1, 0.3], [1, -0.5], [1, 0.5], [1, -0.2]] },
     ads: { zoom: 1.2, time: 0.12, scope: false },
+  },
+  autopistol: {
+    id: 'autopistol',
+    name: 'Hornet MP',
+    kind: 'Machine pistol',
+    blurb: 'Empties twenty rounds in just over a second. For very close corners.',
+    slot: 1, auto: true,
+    damage: 19, headMult: 3.2, legMult: 0.8, armorPen: 0.5, pellets: 1,
+    rpm: 980, mag: 20, reserve: 80, reloadTime: 1.8, perShell: false, drawTime: 0.4,
+    moveFactor: 1.0, range: 50, falloff: 0.8,
+    spread: { base: 0.016, ads: 0.009, move: 0.016, air: 0.07, perShot: 0.0032, max: 0.055 },
+    recoil: { pitch: 0.0125, yaw: 0.0095, recover: 9, pattern: SMG_PATTERN },
+    ads: { zoom: 1.15, time: 0.12, scope: false },
+  },
+  revolver: {
+    id: 'revolver',
+    name: 'Ironhand .44',
+    kind: 'Heavy revolver',
+    blurb: 'Six rounds that hit like a rifle. Make each one count.',
+    slot: 1, auto: false,
+    damage: 57, headMult: 3, legMult: 0.8, armorPen: 0.86, pellets: 1,
+    rpm: 140, mag: 6, reserve: 24, reloadTime: 2.6, perShell: false, drawTime: 0.5,
+    moveFactor: 0.97, range: 90, falloff: 0.92,
+    spread: { base: 0.008, ads: 0.0022, move: 0.035, air: 0.12, perShot: 0.02, max: 0.06 },
+    recoil: { pitch: 0.048, yaw: 0.012, recover: 6.5, pattern: [[1, 0.35], [1, -0.4], [1, 0.2]] },
+    ads: { zoom: 1.3, time: 0.16, scope: false },
   },
   knife: {
     id: 'knife',
@@ -136,6 +209,8 @@ export const KNIFE_HEAVY = { damage: 75, cooldown: 1.0, backstabMult: 2.6 } as c
 
 export const isPrimary = (v: unknown): v is PrimaryId =>
   typeof v === 'string' && (PRIMARIES as string[]).includes(v);
+export const isSecondary = (v: unknown): v is SecondaryId =>
+  typeof v === 'string' && (SECONDARIES as string[]).includes(v);
 
 export const weaponIndex = (id: WeaponId): number => WEAPON_ORDER.indexOf(id);
 export const weaponFromIndex = (i: number): WeaponId => WEAPON_ORDER[i] ?? 'knife';

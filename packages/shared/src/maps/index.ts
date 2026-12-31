@@ -2,13 +2,14 @@ import type { MapId } from '../constants.ts';
 import { CollisionWorld } from '../world.ts';
 import type { MapDef, Zone } from './builder.ts';
 import { desert } from './desert.ts';
+import { downtown } from './downtown.ts';
 import { industrial } from './industrial.ts';
 
 export * from './builder.ts';
 
-const BUILD: Record<MapId, () => MapDef> = { industrial, desert };
-export const MAP_IDS: MapId[] = ['industrial', 'desert'];
-export const MAP_NAMES: Record<MapId, string> = { industrial: 'Industrial District', desert: 'Desert Facility' };
+const BUILD: Record<MapId, () => MapDef> = { industrial, desert, downtown };
+export const MAP_IDS: MapId[] = ['industrial', 'desert', 'downtown'];
+export const MAP_NAMES: Record<MapId, string> = { industrial: 'Industrial District', desert: 'Desert Facility', downtown: 'Downtown Heights' };
 
 export interface LoadedMap {
   def: MapDef;
@@ -39,5 +40,5 @@ export function siteAt(def: MapDef, x: number, y: number, z: number): 'A' | 'B' 
 
 export function areaAt(def: MapDef, x: number, y: number, z: number): string {
   if (y < -1) return 'Tunnel';
-  return def.areas.find((a) => x >= a.x0 && x <= a.x1 && z >= a.z0 && z <= a.z1)?.name ?? '';
+  return def.areas.find((a) => x >= a.x0 && x <= a.x1 && z >= a.z0 && z <= a.z1 && y < (a.y1 ?? Infinity))?.name ?? '';
 }

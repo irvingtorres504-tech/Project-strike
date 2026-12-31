@@ -30,7 +30,7 @@ What the game expects after `scale`, `rotation` and `offset` are applied:
 - `sightY` is the height of the sight line. Aiming down sights moves it to the centre of the screen.
 - `gripR` and `gripL` move the hands if they do not meet the new model. Both are optional.
 - `magNode` and `actionNode` name the parts that reloading and firing should move, exactly as in your modelling tool.
-  Both are optional. A bone works too.
+  Both are optional. A bone works too. On the revolver they are the cylinder and the hammer.
 
 The same model is used in first person, in other players' hands and in the world. If the file fails to load, the
 game logs a warning and keeps the built-in model. The pictures in the menus always show the built-in one.
@@ -39,7 +39,7 @@ Draco or KTX2 compression is not set up. Export plain `.glb` files, and keep eac
 
 ## Balance
 
-Every number that affects play is in `packages/shared/src/weapons.ts` and `constants.ts`. The server and the client
+Every number that affects play is in `packages/shared/src/weapons.ts`, `powers.ts` and `constants.ts`. The server and the client
 both read them, so a change in one place applies to both. Rebuild and redeploy after changing them.
 
 ## Sounds
@@ -52,8 +52,10 @@ mono `Float32Array` at 44.1 kHz and return that under the same name.
 A map is a TypeScript file in `packages/shared/src/maps/` that uses `MapBuilder`. The same boxes drive collision,
 bullets, lighting and the radar, so they cannot disagree. A new map needs:
 
-1. A file that returns a `MapDef`: boxes, props, lamps, spawns, two sites, named areas, sky and menu camera moves.
+1. A file that returns a `MapDef`: boxes, props, lamps, spawns, two sites, Hotspot zones, places for supply crates, named
+   areas, sky and menu camera moves.
 2. An id in `MapId` (`constants.ts`) and entries in `maps/index.ts`.
 
 `packages/shared/test/maps.test.ts` then checks it: spawns must be free, every area reachable on foot, both sites big
-enough to plant in, and the two teams must not see each other at spawn.
+enough to plant in, zones reachable from both sides, crate spots open to the sky, and the two teams must not see each
+other at spawn.

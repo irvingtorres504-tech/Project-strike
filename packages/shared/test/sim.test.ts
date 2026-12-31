@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   Btn, CollisionWorld, computeDamage, createSim, cleanName, decodeCmds, decodeSnapshot, encodeCmds, encodeSnapshot,
-  headCenter, pelletDirs, rayPlayer, stepPlayer, WEAPONS, type Cmd, type PlayerSim, type Snapshot, type StepEvents,
+  headCenter, pelletDirs, PRIMARIES, rayPlayer, stepPlayer, WEAPONS, type Cmd, type PlayerSim, type Snapshot, type StepEvents,
 } from '../src/index.ts';
 
 const ground = { x0: -50, y0: -1, z0: -50, x1: 50, y1: 0, z1: 50 };
@@ -64,7 +64,7 @@ describe('movement', () => {
 });
 
 describe('weapons', () => {
-  it.each(['rifle', 'smg', 'sniper', 'shotgun'] as const)('%s fires at its rated speed and empties its magazine', (id) => {
+  it.each(PRIMARIES)('%s fires at its rated speed and empties its magazine', (id) => {
     const w = new CollisionWorld([ground]), s = createSim(id), def = WEAPONS[id];
     // Alternate the trigger every tick so semi-automatic weapons keep firing.
     const at: number[] = [];
@@ -121,8 +121,8 @@ describe('weapons', () => {
   it('fires on the same tick after every trip through a snapshot', () => {
     const w = new CollisionWorld([ground]);
     const trip = (sim: PlayerSim): PlayerSim => decodeSnapshot(encodeSnapshot({
-      tick: 1, ack: 1, phase: 3, timeLeft: 1, others: [], bomb: { state: 0, carrier: 255, x: 0, y: 0, z: 0, timer: 0, progress: 0, actor: 255 },
-      self: { alive: true, shielded: false, spawnId: 1, spawnYaw: 0, hp: 100, armor: 100, respawn: 0, sim },
+      tick: 1, ack: 1, phase: 3, timeLeft: 1, others: [], bomb: { state: 0, carrier: 255, x: 0, y: 0, z: 0, timer: 0, progress: 0, actor: 255 }, zone: null,
+      self: { alive: true, shielded: false, spawnId: 1, spawnYaw: 0, hp: 100, armor: 100, overshield: 0, cloak: 0, respawn: 0, sim },
     })).self!.sim;
     for (const id of ['rifle', 'smg', 'sniper', 'shotgun'] as const) {
       const server = createSim(id);
@@ -179,7 +179,7 @@ describe('hitboxes', () => {
 
 describe('protocol', () => {
   it('round-trips commands and rejects malformed packets', () => {
-    const cmds: Cmd[] = [1, 2, 3].map((i) => ({ seq: 40 + i, buttons: i * 100, yaw: i / 4, pitch: -i / 8, viewTick: 1000.5 }));
+    const cmds: Cmd[] = [1, 2, 3].map((i) => ({ seq: 40 + i, buttons: i * 300_000, yaw: i / 4, pitch: -i / 8, viewTick: 1000.5 }));
     expect(decodeCmds(encodeCmds(cmds))).toEqual(cmds);
     expect(decodeCmds(new ArrayBuffer(0))).toBeNull();
     expect(decodeCmds(new ArrayBuffer(6))).toBeNull();
@@ -192,11 +192,12 @@ describe('protocol', () => {
     Object.assign(sim, { x: 1.5, y: 0.25, z: -3.5, vx: 0.5, crouch: 0.5, ads: 1, slot: 1 });
     const snap: Snapshot = {
       tick: 123456, ack: 789, phase: 4, timeLeft: 2400,
-      self: { alive: true, shielded: false, spawnId: 7, spawnYaw: 0.5, hp: 88, armor: 40, respawn: 0, sim },
+      self: { alive: true, shielded: false, spawnId: 7, spawnYaw: 0.5, hp: 88, armor: 40, overshield: 60, cloak: 200, respawn: 0, sim },
       bomb: { state: 3, carrier: 255, x: 10, y: 0, z: -4, timer: 1200, progress: 0.2, actor: 4 },
+      zone: { index: 2, holder: 'contested', moves: 900 },
       others: Array.from({ length: 9 }, (_, i) => ({
-        idx: i, alive: true, grounded: true, ads: false, reloading: false, using: false, shielded: false,
-        x: i, y: 0, z: -i, yaw: 0.25 * i, pitch: -0.1, crouch: 1, weapon: 2, hp: 255,
+        idx: i, alive: true, grounded: true, ads: false, reloading: false, using: false, shielded: false, sprinting: i % 2 === 0, cloaked: i === 3,
+        x: i, y: 0, z: -i, yaw: 0.25 * i, pitch: -0.1, crouch: 1, weapon: 10, hp: 255,
       })),
     };
     const bytes = encodeSnapshot(snap);
@@ -205,6 +206,9 @@ describe('protocol', () => {
     expect(back.self).toEqual(snap.self);
     expect(back.others[4]!.yaw).toBeCloseTo(1, 3);
     expect(back.others[4]!.x).toBeCloseTo(4, 2);
+    expect(back.others[4]).toMatchObject({ weapon: 10, crouch: 1, sprinting: true, cloaked: false });
+    expect(back.others[3]).toMatchObject({ sprinting: false, cloaked: true });
+    expect(back.zone).toEqual(snap.zone);
     expect(back.bomb.progress).toBeCloseTo(0.2, 2);
   });
 

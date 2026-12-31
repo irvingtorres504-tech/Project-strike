@@ -15,16 +15,22 @@ export interface PlayOpts {
   delay?: number;
 }
 
-/** Thin layer over Web Audio: lazy buffers, positional playback, volume buses. */
+/** Thin layer over Web Audio: buffers made in the background, positional playback, volume buses. */
 class AudioEngine {
   private ctx: AudioContext | null = null;
   private master!: GainNode;
   private fx!: GainNode;
   private ui!: GainNode;
   private amb!: GainNode;
+  /** What the player hears of the world. Wide open except after a flashbang. */
+  private ears!: BiquadFilterNode;
+  private hearing!: GainNode;
+  private deafUntil = 0;
   private readonly buffers = new Map<string, AudioBuffer>();
   private ambient: { id: MapId; node: AudioBufferSourceNode; gain: GainNode } | null = null;
   private wantAmbient: MapId | null = null;
+  /** A worker is still rendering the bank. */
+  private rendering = false;
   private voices = 0;
   private readonly recent = new Map<string, number>();
 
@@ -37,8 +43,11 @@ class AudioEngine {
     limiter.threshold.value = -10; limiter.ratio.value = 8; limiter.attack.value = 0.002; limiter.release.value = 0.12;
     limiter.connect(ctx.destination);
     this.master = ctx.createGain(); this.master.connect(limiter);
-    const bus = () => { const g = ctx.createGain(); g.connect(this.master); return g; };
-    this.fx = bus(); this.ui = bus(); this.amb = bus();
+    const bus = (to: AudioNode) => { const g = ctx.createGain(); g.connect(to); return g; };
+    this.hearing = bus(this.master);
+    this.ears = ctx.createBiquadFilter(); this.ears.type = 'lowpass'; this.ears.frequency.value = ctx.sampleRate / 2; this.ears.Q.value = 0.3;
+    this.ears.connect(this.hearing);
+    this.fx = bus(this.ears); this.amb = bus(this.ears); this.ui = bus(this.master);
     this.applyVolumes();
     useSettings.subscribe(() => this.applyVolumes());
     this.prepare();
@@ -54,8 +63,28 @@ class AudioEngine {
     this.amb.gain.setTargetAtTime(s.ambience * 0.5, t, 0.2);
   }
 
-  /** Render the whole bank in small slices so it never costs a frame. */
+  /** Render the whole bank in a worker: the longest sounds take more than a frame each. */
   private prepare(): void {
+    const names = Object.keys(SOUNDS);
+    let left = names.length;
+    const giveUp = (): void => { this.rendering = false; this.prepareHere(); this.setAmbient(this.wantAmbient); };
+    try {
+      const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+      this.rendering = true;
+      w.onmessage = (e: MessageEvent<{ name: string; data: Float32Array<ArrayBuffer> }>) => {
+        const { name, data } = e.data;
+        // Something played before its turn has already been made on the spot.
+        if (!this.buffers.has(name)) this.store(name, data);
+        if (--left === 0) { this.rendering = false; w.terminate(); }
+        if (name === `amb_${this.wantAmbient}`) this.setAmbient(this.wantAmbient);
+      };
+      w.onerror = () => { w.terminate(); giveUp(); };
+      for (const n of names) w.postMessage(n);
+    } catch { giveUp(); }
+  }
+
+  /** Without workers: small slices between frames. The ambience waits until it is asked for. */
+  private prepareHere(): void {
     const names = Object.keys(SOUNDS).filter((n) => !n.startsWith('amb_'));
     const next = (): void => {
       const end = performance.now() + 4;
@@ -65,16 +94,18 @@ class AudioEngine {
     next();
   }
 
+  private store(name: string, data: Float32Array<ArrayBuffer>): AudioBuffer {
+    const b = this.ctx!.createBuffer(1, data.length, RATE);
+    b.copyToChannel(data, 0);
+    this.buffers.set(name, b);
+    return b;
+  }
+
   private buffer(name: string): AudioBuffer | null {
     const have = this.buffers.get(name);
     if (have || !this.ctx) return have ?? null;
     const make = SOUNDS[name];
-    if (!make) return null;
-    const data = make();
-    const b = this.ctx.createBuffer(1, data.length, RATE);
-    b.copyToChannel(data, 0);
-    this.buffers.set(name, b);
-    return b;
+    return make ? this.store(name, make()) : null;
   }
 
   play(name: string, o: PlayOpts = {}): void {
@@ -106,10 +137,28 @@ class AudioEngine {
       p.positionX.value = o.at.x; p.positionY.value = o.at.y; p.positionZ.value = o.at.z;
       tail.connect(p); tail = p;
     }
-    tail.connect(o.ui ? this.ui : this.fx);
+    // The ringing after a flash is in the head, so deafness does not touch it.
+    tail.connect(o.ui || name === 'flash_ring' ? this.ui : this.fx);
     this.voices++;
     src.onended = () => { this.voices--; tail.disconnect(); };
     src.start(ctx.currentTime + (o.delay ?? 0));
+  }
+
+  /** After a flashbang: the world goes dull and distant and comes back over `seconds`. */
+  deafen(seconds: number): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t = ctx.currentTime, end = t + Math.max(0.1, seconds);
+    // A second, weaker flash must not cut the first one short.
+    if (end <= this.deafUntil) return;
+    this.deafUntil = end;
+    for (const [p, dull, open] of [[this.ears.frequency, 420, ctx.sampleRate / 2], [this.hearing.gain, 0.3, 1]] as const) {
+      p.cancelScheduledValues(t);
+      p.setValueAtTime(p.value, t);
+      p.exponentialRampToValueAtTime(dull, t + 0.03);
+      p.setValueAtTime(dull, t + (end - t) * 0.35);
+      p.exponentialRampToValueAtTime(open, end);
+    }
   }
 
   setListener(x: number, y: number, z: number, yaw: number, pitch: number): void {
@@ -138,7 +187,8 @@ class AudioEngine {
       old.node.stop(ctx.currentTime + 2);
       this.ambient = null;
     }
-    const buf = id && this.buffer(`amb_${id}`);
+    // Too long to render on the spot while a worker is at it: it starts when it arrives.
+    const buf = id && (this.buffers.get(`amb_${id}`) ?? (this.rendering ? null : this.buffer(`amb_${id}`)));
     if (!id || !buf) return;
     const node = ctx.createBufferSource(), gain = ctx.createGain();
     node.buffer = buf; node.loop = true;

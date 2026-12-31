@@ -44,6 +44,8 @@ export interface MapLight { x: number; y: number; z: number; color: [number, num
 export interface Spawn { x: number; y: number; z: number; yaw: number }
 export interface Zone { x0: number; z0: number; x1: number; z1: number; y0: number; y1: number }
 
+export interface Hotspot extends Zone { name: string }
+
 export interface MapDef {
   id: MapId;
   name: string;
@@ -54,8 +56,12 @@ export interface MapDef {
   lights: MapLight[];
   spawns: { attackers: Spawn[]; defenders: Spawn[]; deathmatch: Spawn[] };
   sites: { A: Zone; B: Zone };
-  /** Named areas for the HUD location readout. */
-  areas: { name: string; x0: number; z0: number; x1: number; z1: number }[];
+  /** Zones Hotspot mode moves between, in order. Consecutive ones should be far apart. */
+  hotspots: Hotspot[];
+  /** Where supply crates may land: open to the sky, on ground anyone can walk to. */
+  crates: { x: number; y: number; z: number }[];
+  /** Named areas for the HUD location readout, the most specific first. With `y1`, only below that height. */
+  areas: { name: string; x0: number; z0: number; x1: number; z1: number; y1?: number }[];
   sky: {
     sun: [number, number, number];
     sunColor: string; sunIntensity: number;
@@ -70,6 +76,9 @@ export interface MapDef {
 
 /** An opening in a wall: a span along the wall and a vertical range. */
 export interface Opening { a: number; b: number; bottom?: number; top: number }
+
+/** A hole in a facade: a span along the wall between two absolute heights. */
+export interface Hole { a: number; b: number; lo: number; hi: number }
 
 export const T = 0.4;
 
@@ -109,6 +118,47 @@ export class MapBuilder {
     if (at < to) put(at, to, y, y + h);
   }
 
+  /**
+   * One wall face with any number of holes, cut into as few boxes as possible. Works across several storeys at once.
+   * Hole heights are absolute; a hole that reaches the top of the wall leaves a gap in it.
+   */
+  facade(axis: 'x' | 'z', at: number, from: number, to: number, y0: number, y1: number, mat: Mat, holes: Hole[] = [], t = T): void {
+    const cut = (lo: number, hi: number, vals: number[]) => [...new Set([lo, hi, ...vals.filter((v) => v > lo && v < hi)])].sort((p, q) => p - q);
+    const as = cut(from, to, holes.flatMap((h) => [h.a, h.b])), ys = cut(y0, y1, holes.flatMap((h) => [h.lo, h.hi]));
+    const solid = (i: number, j: number): boolean => {
+      const a = (as[i]! + as[i + 1]!) / 2, y = (ys[j]! + ys[j + 1]!) / 2;
+      return !holes.some((h) => a > h.a && a < h.b && y > h.lo && y < h.hi);
+    };
+    /** Joins solid cells into runs along u, then equal runs that touch along v. */
+    const merge = (n: number, v0: number, v1: number, full: (u: number, v: number) => boolean): [u0: number, u1: number, v0: number, v1: number][] => {
+      const out: [number, number, number, number][] = [];
+      for (let v = v0; v < v1; v++) for (let u = 0; u < n; u++) {
+        if (!full(u, v)) continue;
+        const start = u;
+        while (u < n && full(u, v)) u++;
+        const below = out.find((p) => p[0] === start && p[1] === u && p[3] === v);
+        if (below) below[3] = v + 1; else out.push([start, u, v, v + 1]);
+      }
+      return out;
+    };
+    // Each range of heights is laid in courses or in piers, or split in two, whichever takes the fewest boxes.
+    const n = as.length - 1, memo = new Map<number, Hole[]>();
+    const best = (j0: number, j1: number): Hole[] => {
+      const known = memo.get(j0 * 99 + j1);
+      if (known) return known;
+      const courses = merge(n, j0, j1, solid).map(([i0, i1, a, b]) => ({ a: as[i0]!, b: as[i1]!, lo: ys[a]!, hi: ys[b]! }));
+      const piers = merge(j1 - j0, 0, n, (v, i) => solid(i, j0 + v)).map(([a, b, i0, i1]) => ({ a: as[i0]!, b: as[i1]!, lo: ys[j0 + a]!, hi: ys[j0 + b]! }));
+      let pick = courses.length <= piers.length ? courses : piers;
+      for (let k = j0 + 1; k < j1; k++) if (best(j0, k).length + best(k, j1).length < pick.length) pick = [...best(j0, k), ...best(k, j1)];
+      memo.set(j0 * 99 + j1, pick);
+      return pick;
+    };
+    const reach = t / 2 - 0.005;
+    for (const p of best(0, ys.length - 1)) {
+      if (axis === 'x') this.box(p.a === from ? p.a - reach : p.a, p.lo, at - t / 2, p.b === to ? p.b + reach : p.b, p.hi, at + t / 2, mat);
+      else this.box(at - t / 2, p.lo, p.a, at + t / 2, p.hi, p.b, mat);
+    }
+  }
   /**
    * Straight stairs climbing from `y0` to `y1` between two points on an axis.
    * Each step is a solid box, so there is never a gap underneath.
@@ -255,12 +305,12 @@ export class MapBuilder {
     this.box(-x - 1, 0, z, x + 1, h, z + 1, mat);
     this.box(-x - 1, 0, -z, -x, h, z, mat);
     this.box(x, 0, -z, x + 1, h, z, mat);
-    // Player clip above the walls keeps everyone inside.
+    // Player clip above the walls keeps everyone inside, even three Updrafts from the highest roof.
     const clip = { hidden: true, clip: true };
-    this.box(-x - 1, h, -z - 1, x + 1, h + 8, -z, mat, clip);
-    this.box(-x - 1, h, z, x + 1, h + 8, z + 1, mat, clip);
-    this.box(-x - 1, h, -z, -x, h + 8, z, mat, clip);
-    this.box(x, h, -z, x + 1, h + 8, z, mat, clip);
+    this.box(-x - 1, h, -z - 1, x + 1, h + 24, -z, mat, clip);
+    this.box(-x - 1, h, z, x + 1, h + 24, z + 1, mat, clip);
+    this.box(-x - 1, h, -z, -x, h + 24, z, mat, clip);
+    this.box(x, h, -z, x + 1, h + 24, z, mat, clip);
   }
 }
 
