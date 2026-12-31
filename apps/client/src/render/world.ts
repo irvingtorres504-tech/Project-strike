@@ -73,13 +73,16 @@ function toGeometry(b: Bucket, light: Float32Array): BufferGeometry {
   return g;
 }
 
+/** How much of the sky is covered. */
+const CLOUDS: Record<MapId, number> = { industrial: 0.85, desert: 0.35, downtown: 0.28 };
+
 function buildSky(def: MapDef): Mesh {
   const s = def.sky, sun = new Vector3(...s.sun).normalize();
   const mat = new ShaderMaterial({
     side: BackSide, depthWrite: false, fog: false,
     uniforms: {
       zenith: { value: new Color(s.zenith) }, horizon: { value: new Color(s.horizon) }, ground: { value: new Color(s.ground) },
-      sunColor: { value: new Color(s.sunColor) }, sun: { value: sun }, clouds: { value: def.id === 'industrial' ? 0.85 : 0.35 },
+      sunColor: { value: new Color(s.sunColor) }, sun: { value: sun }, clouds: { value: CLOUDS[def.id] },
     },
     vertexShader: 'varying vec3 d; void main(){ d = position; vec4 p = projectionMatrix * mat4(mat3(modelViewMatrix)) * vec4(position, 1.0); gl_Position = p.xyww; }',
     fragmentShader: `

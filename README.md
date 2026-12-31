@@ -3,9 +3,12 @@
 A tactical multiplayer shooter that runs in the browser. Two to ten players, no installation, no accounts.
 Create a room, send the link, play.
 
-- **Two modes.** Classic Bomb (rounds, plant and defuse) and Deathmatch (free for all with respawns).
-- **Two maps.** Industrial District and Desert Facility.
-- **Six weapons.** Assault rifle, SMG, sniper rifle, shotgun, pistol and knife.
+- **Four modes.** Classic Bomb, Hotspot, Impostor and Deathmatch.
+- **Three maps.** Industrial District, Desert Facility and Downtown Heights, a city with eleven buildings, long streets
+  and reachable roofs for snipers.
+- **Eleven weapons.** Seven primaries, three sidearms and a knife. Dropped guns can be picked up by anyone.
+- **Grenades, streak abilities and supply crates** in every mode.
+- **Every key can be changed**, mouse buttons and wheel included.
 - **Public and private rooms**, five-letter codes, invite links and a room browser.
 - **The server decides everything**: movement, hits, ammunition, rounds and scores. There are no bots.
 
@@ -36,16 +39,38 @@ firewall allows that port. For friends elsewhere, deploy it.
 
 ## Controls
 
+These are the defaults. **Settings > Controls** changes all of them except Esc. It opens from the main menu, the lobby and
+the pause menu, gives every action a second key, and can turn sprint and crouch into toggles.
+
 | Key | Action | Key | Action |
 | --- | --- | --- | --- |
 | W A S D | Move | R | Reload |
-| Mouse | Aim | 1 2 3 | Primary, pistol, knife |
-| Left click | Fire | Q | Last weapon |
-| Right click | Aim down sights | E | Plant or defuse |
-| Space | Jump | G | Drop the charge |
-| Shift | Walk quietly | B | Choose primary weapon |
-| C | Crouch | Tab | Scoreboard |
-| | | Esc | Pause |
+| Mouse | Aim | 1 2 3 | Primary, sidearm, knife |
+| Left click | Fire | Q, wheel | Last weapon, next or previous |
+| Right click | Aim down sights | E | Use: pick up, open a crate, plant, defuse, identify a body |
+| Space | Jump | G | Drop the charge, or the gun in hand |
+| Shift | Sprint | F | Throw a grenade |
+| C | Crouch | T | Change grenade |
+| V | Walk quietly | X | Streak ability |
+| Tab | Scoreboard | Z | Crate power |
+| Esc | Pause | B | Choose weapons and ability |
+
+## Modes
+
+- **Classic Bomb.** Attackers plant the charge at A or B, defenders stop them. One life per round.
+- **Hotspot.** Two teams fight over one zone. Holding it alone scores a point per second, and it moves every minute.
+- **Impostor.** Three players or more, all dressed in different colours. Some are secretly impostors and have to kill
+  everybody else before they are found out. Deaths are not announced: somebody has to find the body. With five or more
+  players one of the innocents is a detective, who learns how each body died.
+- **Deathmatch.** Everyone for themselves, with respawns.
+
+## Grenades, abilities and crates
+
+- **Grenades.** Everyone spawns with a frag, a flashbang and a smoke grenade.
+- **Streak ability.** Three kills charge the ability picked in the menu: Overdrive, Aegis, Recon Sweep, Airstrike, Blink
+  or Phantom. In modes with respawns, dying before it is full starts the count again. A full charge is kept.
+- **Supply crates.** They come down by parachute during the match, marked on the radar and on the screen. Whoever opens one
+  gets a power at random: Slipstream, Updraft, Mend, Eclipse, Ember or Sonar.
 
 ## Deploy to Render
 
@@ -102,9 +127,10 @@ npm run test:load
 ```
 
 `test:e2e` needs Chrome or Edge. It plays full matches between separate browser sessions: joining by link, by code and
-from the list, movement, damage, kills, planting, defusing, scores, reloading the page, losing the connection and changing
-the map in the middle of a match.
-Set `CHROME_PATH` if the browser is not found.
+from the list, movement, damage, kills, planting, defusing, scores, reloading the page, losing the connection, changing
+the map in the middle of a match, Hotspot with a gun changing hands, grenades, a charged ability and a crate, a whole
+Impostor round, and reassigning keys. It takes about three minutes. At most five players run at once; `E2E_PLAYERS`
+changes that. Set `CHROME_PATH` if the browser is not found.
 
 `test:load` measures the server with two full rooms, 20 simulated connections. `npm run test:load -- 4` uses 40. They
 exist only in that test.
@@ -116,8 +142,11 @@ exist only in that test.
 - **Wallhacks are possible.** The server prevents speed, damage and ammunition cheats, but it sends every player's
   position to everyone, so a modified client could show enemies through walls. It does not detect aiming aids.
 - **One server process.** Matches live in memory. Running several copies would need rooms pinned to a process.
-- **Not in the game:** grenades, an economy and buying phase, shooting through walls, voice or text chat, spectating
-  as a separate role.
+- **Impostor relies on that too.** The server never sends secret roles or who killed whom, but a modified client can see
+  the moment somebody disappears.
+- **Impostor needs talking.** There is no voice or text chat, so use a call.
+- **Not in the game:** an economy and buying phase, shooting through walls, voice or text chat, spectating as a separate
+  role.
 - **Collision is a custom engine**, not Rapier. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains why.
 
 ## Documentation

@@ -82,8 +82,8 @@ async function moves(p, watcher, what) {
   try { await until(`${p.name} to move ${what}`, async () => { await p.page.evaluate(() => { window.strike.input.yaw += 0.5; }); const r = await seen(); return r && !near(r, from, 1); }, 6000, 120); } finally { await key(p, 'w', false); }
 }
 
-/** Walk until the target is in sight, then fire until it goes down. */
-async function hunt(p, target) {
+/** Walk until the target is in sight, then fire until it goes down. `tap` clicks again and again, for guns that fire once per click. */
+async function hunt(p, target, tap = false) {
   const idx = (await target.state()).idx, before = await target.state();
   const sees = () => p.page.evaluate((i) => window.sees(i), idx);
   if (!(await sees())) await walk(p, before.x, before.z, sees);
@@ -93,7 +93,11 @@ async function hunt(p, target) {
   await target.page.evaluate(() => { window.low = 100; });
   await p.page.mouse.down();
   try {
-    await until(`${p.name} to eliminate ${target.name}`, async () => !(await target.state()).alive, 9000, 30);
+    await until(`${p.name} to eliminate ${target.name}`, async () => {
+      if (tap) { await p.page.mouse.up(); await sleep(40); await p.page.mouse.down(); }
+      if (tap && (await p.state()).mag === 0) await p.page.keyboard.press('r');
+      return !(await target.state()).alive;
+    }, tap ? 14000 : 9000, 30);
   } finally { await p.page.mouse.up(); await p.page.evaluate(() => { window.nav.aim = -1; }); }
   return target.page.evaluate(() => window.low);
 }
@@ -109,18 +113,23 @@ const entry = (s, idx) => s.room.players.find((p) => p.idx === idx);
 const phase = (p, ...want) => until(`${p.name} to reach phase ${want}`, async () => want.includes((await p.state()).phase), 25000);
 const shot = (p, name) => (process.env.SHOTS ? p.page.screenshot({ path: path.join(process.env.SHOTS, `${name}.png`) }) : null);
 
-// The longest scenario starts first; the others join once its map is loaded, so loads do not pile up.
-let free; const quiet = new Promise((r) => { free = r; });
+// Every player is a whole 3D game, so only this many run at once: a machine that cannot keep up misses short phases.
+const MOST_PLAYERS = Number(process.env.E2E_PLAYERS ?? 5);
+const PLAYERS = { 'full bomb match': 2, 'deathmatch and reconnect': 3, 'defuse on the desert map': 2, 'hotspot downtown': 2, impostor: 3, 'controls menu': 1 };
+let playing = 0; const waiting = [];
+async function takeTurn(n) { while (playing > 0 && playing + n > MOST_PLAYERS) await new Promise((r) => { waiting.push(r); }); playing += n; }
+function endTurn(n) { playing -= n; waiting.splice(0).forEach((r) => r()); }
 
 const small = { width: 800, height: 450, settings: { quality: 'low' } };
 let browser;
 
-async function createRoom(p, { mode, isPrivate = true, rounds, map }) {
+async function createRoom(p, { mode, isPrivate = true, rounds, map, goal }) {
   await p.click('create');
   const pick = (text) => p.page.evaluate((t) => { [...document.querySelectorAll('label')].find((l) => l.textContent.includes(t)).querySelector('input').click(); }, text);
   if (mode) await pick(mode);
   if (map) await pick(map);
-  if (rounds) await p.page.evaluate((r) => { [...document.querySelectorAll('fieldset')].find((f) => f.textContent.startsWith('Rounds to win')).querySelectorAll('label').forEach((l) => { if (l.textContent === r) l.querySelector('input').click(); }); }, String(rounds));
+  if (rounds) await p.page.evaluate((r) => { [...document.querySelectorAll('fieldset')].find((f) => f.textContent.startsWith('Rounds to')).querySelectorAll('label').forEach((l) => { if (l.textContent === r) l.querySelector('input').click(); }); }, String(rounds));
+  if (goal) await p.page.evaluate((g) => { [...document.querySelectorAll('label')].find((l) => l.textContent.trim() === g).querySelector('input').click(); }, String(goal));
   if (!isPrivate) await pick('Private');
   await p.click('create-submit');
   return p.page.waitForSelector('[data-testid="room-code"]').then((e) => e.evaluate((n) => n.textContent));
@@ -138,7 +147,11 @@ async function enter(...players) {
 
 // Short phases keep the run quick. The fuse is short only where the charge is meant to go off.
 const TIMES = { COUNTDOWN_SECONDS: '1', FREEZE_SECONDS: '1', ROUND_END_SECONDS: '1.5', MATCH_END_SECONDS: '4' };
-const FUSE = { 'full bomb match': '11' };
+const ENV = {
+  'full bomb match': { BOMB_SECONDS: '11' },
+  'hotspot downtown': { CRATE_FIRST_SECONDS: '2', CRATE_EVERY_SECONDS: '5', HOTSPOT_MOVE_SECONDS: '600' },
+  impostor: { IMPOSTOR_PREP_SECONDS: '2' },
+};
 
 const scenarios = {
   async 'full bomb match'(log, join) {
@@ -154,7 +167,6 @@ const scenarios = {
     await enter(a, b);
     await phase(a, PHASE.live);
     log('joined by invite link, both in the 3D world, round 1 live');
-    free();
 
     // Each client sees the other where the other really is, standing and moving.
     const synced = async () => { const [x, y] = await Promise.all([a.state(), b.state()]); return x.remotes[0] && y.remotes[0] && near(x.remotes[0], y, 0.3) && near(y.remotes[0], x, 0.3); };
@@ -293,6 +305,142 @@ const scenarios = {
     log('charge defused, defenders score on both screens');
     return [a, b];
   },
+
+  async 'hotspot downtown'(log, join) {
+    const a = await join('Iris');
+    const code = await createRoom(a, { mode: 'Hotspot', map: 'Downtown', goal: 75 });
+    const b = await join('Jonah');
+    await b.click('join'); await b.page.type('[data-testid="code"]', code); await b.click('join-submit');
+    await a.page.evaluate(() => window.strike.pick({ primary: 'dmr', ability: 'overdrive' }));
+    await b.page.evaluate(() => window.strike.pick({ primary: 'smg' }));
+    await enter(a, b);
+    await phase(a, PHASE.live);
+    const { idx: ia } = await a.state(), { idx: ib } = await b.state(), side = entry(await a.state(), ia).team;
+    log('two sides on the downtown map, match live');
+
+    // Sprinting to the zone, then holding it alone.
+    const middle = await a.page.evaluate(() => { const { game } = window.strike, z = game.map.def.hotspots[game.zone.index];
+      // The middle may be a fountain or a pillar: the nearest place to it where somebody can stand.
+      const cx = (z.x0 + z.x1) / 2, cz = (z.z0 + z.z1) / 2, spots = [];
+      for (let x = z.x0 + 1; x < z.x1 - 1; x += 0.4) for (let y = z.z0 + 1; y < z.z1 - 1; y += 0.4) if (!game.map.move.overlaps(x - 0.6, 0.5, y - 0.6, x + 0.6, 1.8, y + 0.6)) spots.push([x, y]);
+      return spots.sort((p, q) => Math.hypot(p[0] - cx, p[1] - cz) - Math.hypot(q[0] - cx, q[1] - cz))[0];
+    });
+    let top = 0;
+    await key(a, 'Shift', true);
+    try { await walk(a, ...middle, async () => { top = Math.max(top, (await a.state()).speed); return false; }, 40000); } finally { await key(a, 'Shift', false); }
+    assert(top > 6, `sprinting to be faster than running, got ${top.toFixed(1)} m/s`);
+    const points = async (p) => { const { room } = await p.state(); return side === 'attackers' ? room.scoreAttackers : room.scoreDefenders; };
+    const from = await points(b);
+    for (const p of [a, b]) await until(`${p.name} to see the zone score`, async () => (await points(p)) >= from + 2 && (await p.state()).zone.holder === side, 8000);
+    log(`sprinted at ${top.toFixed(1)} m/s and scored in the zone`);
+
+    // A gun changes hands.
+    await a.page.keyboard.press('g');
+    const gun = await until('Jonah to see the dropped gun', async () => (await b.state()).items.guns.find((g) => g.w === 'dmr'), 4000);
+    await walk(b, gun.x, gun.z, async () => (await b.state()).interact?.kind === 'gun' || !(await b.state()).alive, 40000);
+    await b.page.keyboard.press('e');
+    await until('Jonah to hold the marksman rifle', async () => (await b.state()).primary === 'dmr', 3000);
+    await until('Iris to see the submachine gun left in its place', async () => (await a.state()).items.guns.some((g) => g.w === 'smg'), 3000);
+    await until('both sides in the zone to be contested', async () => (await a.state()).zone.holder === 'contested', 4000).catch(() => {});
+    log('a dropped gun was swapped by the other player');
+
+    // A grenade flies on both screens.
+    await b.page.keyboard.press('t');
+    await b.page.keyboard.press('f');
+    await Promise.all([a, b].map((p) => until(`${p.name} to see the grenade`, async () => (await p.state()).nades > 0, 2500, 15)));
+    await until('the grenade to go off', async () => (await a.state()).nades === 0, 4000);
+    log('grenade seen by both players');
+
+    // Three kills charge the ability.
+    const third = async () => (await a.state()).boost === 3;
+    for (let i = 0; i < 5 && !(await third()); i++) {
+      await until('both to be alive', async () => (await a.state()).alive && (await b.state()).alive && !(await b.page.evaluate(() => window.strike.useHud.getState().shielded)), 12000);
+      await hunt(a, b, true);
+    }
+    assert(await third(), 'three kills to fill the boost');
+    await a.page.keyboard.press('x');
+    await until('Overdrive to run', async () => { const s = await a.state(); return s.haste > 0 && s.boost === 0; }, 2000);
+    log('three kills charged the ability and X set it off');
+
+    // Supply crate.
+    const crate = await until('a crate to land', () => a.page.evaluate(() => { const { game } = window.strike; return game.items.crates.find((c) => c.land < game.serverTick) ?? null; }), 30000);
+    await walk(a, crate.x, crate.z, async () => (await a.state()).interact?.kind === 'crate' || !(await a.state()).alive, 45000);
+    await a.page.keyboard.press('e');
+    const held = await until('a power from the crate', async () => { const s = await a.state(); return s.power && s; }, 3000);
+    await a.page.keyboard.press('z');
+    await until('the power to be used', async () => { const s = await a.state(); return s.power !== held.power || s.powerN < held.powerN || held.power === 'mend'; }, 3000);
+    log(`supply crate opened: ${held.power}`);
+    await shot(a, 'e2e-hotspot');
+    void ib;
+    return [a, b];
+  },
+
+  async impostor(log, join) {
+    const a = await join('Lena');
+    const code = await createRoom(a, { mode: 'Impostor', rounds: 3 });
+    const b = await join('Mateo'), c = await join('Nora'), all = [a, b, c];
+    for (const p of [b, c]) { await p.click('join'); await p.page.type('[data-testid="code"]', code); await p.click('join-submit'); }
+    await enter(...all);
+    await phase(a, PHASE.live);
+    await until('everyone to know their role', async () => (await Promise.all(all.map((p) => p.state()))).every((s) => s.role), 5000);
+    const roles = (await Promise.all(all.map((p) => p.state()))).map((s) => s.role);
+    assert(roles.filter((r) => r === 'impostor').length === 1, `one impostor among three, got ${roles}`);
+    const killer = all[roles.indexOf('impostor')], [victim, witness] = all.filter((p) => p !== killer);
+    // Nobody else's screen has been told who it is.
+    for (const p of [victim, witness]) { const s = await p.state(); assert(s.room.players.every((q) => q.idx === s.idx || q.role === null), `${p.name} not to know anybody's role`); }
+    log(`${killer.name} is the impostor and only knows it alone`);
+
+    const iv = (await victim.state()).idx, ik = (await killer.state()).idx;
+    await hunt(killer, victim);
+    await sleep(700);
+    const s = await witness.state();
+    assert(s.feed.length === 0 && entry(s, iv).alive && entry(s, ik).kills === 0, 'the death to stay secret');
+    const body = await until('the body to be lying there', async () => (await witness.state()).items.bodies[0], 3000);
+    log('killed without anybody being told');
+    await walk(witness, body.x, body.z, async () => (await witness.state()).interact?.kind === 'body' || !(await witness.state()).alive, 45000);
+    await witness.page.keyboard.press('e');
+    for (const p of [witness, killer]) await until(`${p.name} to learn that the body was found`, async () => { const x = await p.state(); return !entry(x, iv).alive && entry(x, iv).role === 'innocent' && x.items.bodies[0].found; }, 4000);
+    log('body found and identified on every screen');
+    await shot(witness, 'e2e-impostor-body');
+
+    await hunt(witness, killer);
+    for (const p of all) await until(`${p.name} to see the round end with roles revealed`, async () => { const x = await p.state(); return x.phase === PHASE.roundEnd && entry(x, ik).role === 'impostor'; }, 5000);
+    log('impostor eliminated, innocents win, roles revealed');
+    await phase(a, PHASE.freeze);
+    await until('a second round', async () => (await a.state()).room.round === 2, 3000);
+    return all;
+  },
+
+  async 'controls menu'(log, join) {
+    const a = await join('Pilar');
+    await a.click('settings'); await a.click('controls-tab');
+    await a.click('bind-jump-0');
+    await a.page.keyboard.press('j');
+    await until('jump to be on J', () => a.page.evaluate(() => window.strike.useSettings.getState().binds.jump[0] === 'KeyJ'), 2000);
+    // F belongs to grenades: giving it to reload takes it away.
+    await a.click('bind-reload-0');
+    await a.page.keyboard.press('f');
+    await until('F to move from grenades to reload', () => a.page.evaluate(() => { const { binds } = window.strike.useSettings.getState(); return binds.reload[0] === 'KeyF' && binds.nade[0] === ''; }), 2000);
+    await a.click('bind-nade-0');
+    await a.page.mouse.down({ button: 'middle' }); await a.page.mouse.up({ button: 'middle' });
+    await until('grenades to be on the middle button', () => a.page.evaluate(() => window.strike.useSettings.getState().binds.nade[0] === 'Mouse1'), 2000);
+    await shot(a, 'e2e-controls');
+    // Escape gives up on a capture without closing the window, then closes it.
+    await a.click('bind-use-0'); await a.page.keyboard.press('Escape');
+    assert(await a.page.$('[data-testid="bind-use-0"]'), 'the window to stay open after cancelling a capture');
+    await a.page.keyboard.press('Escape');
+    await until('the window to close', async () => !(await a.page.$('[data-testid="bind-use-0"]')), 2000);
+    log('keys and mouse buttons reassigned');
+    await a.page.reload({ waitUntil: 'load' });
+    await createRoom(a, { mode: 'Deathmatch' });
+    await enter(a);
+    await until('Pilar to stand', async () => (await a.state()).alive);
+    const air = async (k) => { await a.page.keyboard.press(k, { delay: 60 }); let up = false; for (let i = 0; i < 12 && !up; i++) { up = await a.page.evaluate(() => !window.strike.game.sim.grounded); await sleep(25); } await sleep(900); return up; };
+    assert(await air('j'), 'J to jump after reloading the page');
+    assert(!(await air('Space')), 'Space not to jump any more');
+    log('the new keys work in the game and survive a reload');
+    return [a];
+  },
 };
 
 /* ---------------- Run ---------------- */
@@ -305,16 +453,16 @@ browser = await launch();
 try {
   await Promise.all(Object.entries(scenarios).filter(([n]) => n.includes(only)).map(async ([name, run]) => {
     const tag = name.split(' ')[0] === 'full' ? 'bomb' : name.split(' ')[0];
+    await takeTurn(PLAYERS[name]);
     try {
-      if (tag === 'bomb') setTimeout(free, 30000); else if ('full bomb match'.includes(only)) await quiet;
-      const server = await startServer({ ...TIMES, ...(FUSE[name] ? { BOMB_SECONDS: FUSE[name] } : {}) });
+      const server = await startServer({ ...TIMES, ...ENV[name] });
       servers.push(server);
       const people = await run((t) => say(tag, t), (who, query) => player(browser, server.url, who, { ...small, query }));
       const errors = [...new Set(people.flatMap((p) => p.errors))].filter((e) => !/ERR_INTERNET_DISCONNECTED|WebSocket/.test(e));
       if (errors.length) throw new Error(`Browser console errors:\n${errors.slice(0, 5).join('\n')}`);
       results.push([name, true]);
       await Promise.all(people.map((p) => p.context.close()));
-    } catch (err) { results.push([name, false]); say(tag, `FAILED: ${err.message}`); }
+    } catch (err) { results.push([name, false]); say(tag, `FAILED: ${err.message}`); } finally { endTurn(PLAYERS[name]); }
   }));
   for (const s of servers) if (!(await fetch(`${s.url}/healthz`)).ok) throw new Error('A server is no longer healthy');
 } finally { await browser.close(); servers.forEach((s) => s.stop()); }

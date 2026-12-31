@@ -2,6 +2,8 @@ export * from './constants.ts';
 export * from './math.ts';
 export * from './weapons.ts';
 export * from './world.ts';
+export * from './powers.ts';
+export * from './projectile.ts';
 export * from './sim.ts';
 export * from './hitbox.ts';
 export * from './protocol.ts';

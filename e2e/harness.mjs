@@ -73,12 +73,19 @@ export async function player(browser, url, name, { width = 1280, height = 720, q
   page.on('console', (m) => { if (m.type() === 'error') errors.push(`${name}: ${m.text()} ${m.location()?.url ?? ''}`); });
   await page.evaluateOnNewDocument((n, s) => { if (!localStorage.getItem('strike.name')) { localStorage.setItem('strike.name', n); localStorage.setItem('strike.settings', JSON.stringify(s)); } }, name, settings);
   await page.goto(url + query, { waitUntil: 'load' });
-  const click = async (id) => { const el = await page.waitForSelector(`[data-testid="${id}"]:not(:disabled)`, { visible: true, timeout: 60000 }); await el.click(); };
+  const click = async (id) => { const el = await page.waitForSelector(`[data-testid="${id}"]:not(:disabled)`, { visible: true, timeout: 60000 });
+    try { await el.click(); } catch (err) {
+      const over = await el.evaluate((e) => { const r = e.getBoundingClientRect(), o = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return `${Math.round(r.x)},${Math.round(r.y)} ${Math.round(r.width)}x${Math.round(r.height)} covered by <${o?.tagName.toLowerCase()} class="${o?.className}" data-testid="${o?.dataset?.testid ?? ''}"> "${(o?.textContent ?? '').slice(0, 60)}"`; });
+      throw new Error(`${name} could not click ${id}: ${err.message} (${over})`);
+    }
+  };
   const state = () => page.evaluate(() => {
     const { game, useApp, useHud } = window.strike, a = useApp.getState(), h = useHud.getState();
     return {
       screen: a.screen, conn: a.conn, locked: a.locked, idx: a.myIdx, room: a.room, world: a.world, overlay: a.overlay,
       alive: game.alive, x: game.sim.x, y: game.sim.y, z: game.sim.z, yaw: game.cam.yaw, hp: h.hp, armor: h.armor, mag: h.mag, phase: h.phase, seconds: h.seconds, fps: h.fps, ping: h.ping, feed: h.feed, result: h.result, bomb: game.bomb,
+      speed: Math.hypot(game.sim.vx, game.sim.vz), primary: game.sim.primary, boost: game.sim.boost, haste: game.sim.haste, power: game.sim.power, powerN: game.sim.powerN, stamina: game.sim.stamina,
+      items: game.items, nades: game.nades.size, zone: game.zone, role: h.role, interact: h.interact, corpses: game.corpses.length,
       remotes: [...game.remotes.values()].map((r) => ({ idx: r.idx, x: r.x, y: r.y, z: r.z, yaw: r.yaw, weapon: r.weapon, team: r.team })),
     };
   });

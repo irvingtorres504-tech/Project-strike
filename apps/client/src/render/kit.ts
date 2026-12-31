@@ -1,6 +1,6 @@
 import {
   BufferGeometry, CapsuleGeometry, Color, CylinderGeometry, ExtrudeGeometry, Float32BufferAttribute, Group, Mesh, MeshStandardMaterial,
-  Shape, SphereGeometry, type Material, type Texture,
+  Path, Shape, SphereGeometry, type Material, type Texture,
 } from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
@@ -62,6 +62,16 @@ export class Kit {
 
   capsule(mat: KitMat, color: string, x: number, y: number, z: number, r: number, len: number, rx = 0, ry = 0, rz = 0): this {
     return this.add(mat, new CapsuleGeometry(r, len, 3, 9), color, x, y, z, rx, ry, rz);
+  }
+
+  /** Hollow tube along Z that can be looked through: sights, muzzles and collars. */
+  ring(mat: KitMat, color: string, x: number, y: number, z: number, r: number, hole: number, len: number, seg = 18): this {
+    const s = new Shape(), h = new Path();
+    s.absarc(0, 0, r, 0, Math.PI * 2); h.absarc(0, 0, hole, 0, Math.PI * 2, true);
+    s.holes.push(h);
+    const g = new ExtrudeGeometry(s, { depth: len, bevelEnabled: false, curveSegments: seg });
+    g.translate(0, 0, -len / 2);
+    return this.add(mat, g, color, x, y, z);
   }
 
   /** Side profile given as [z, y] points, extruded across X and bevelled. */

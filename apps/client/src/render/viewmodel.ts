@@ -1,15 +1,24 @@
 import {
-  AdditiveBlending, DirectionalLight, DoubleSide, Group, HemisphereLight, Mesh, MeshBasicMaterial, PerspectiveCamera, PlaneGeometry, PointLight,
-  Quaternion, Scene, Vector3, type Object3D,
+  AdditiveBlending, Box3, DirectionalLight, DoubleSide, Euler, Group, HemisphereLight, Matrix4, Mesh, MeshBasicMaterial, PerspectiveCamera, PlaneGeometry,
+  PointLight, Quaternion, Scene, Vector3, type Object3D,
 } from 'three';
-import { clamp, lerp, WEAPONS, type MapDef, type Team, type WeaponId } from '@strike/shared';
+import { clamp, isSecondary, lerp, THROW, WEAPONS, type MapDef, type NadeId, type WeaponId } from '@strike/shared';
 import type { ViewWeapon } from '../game/game.ts';
 import { flashTexture } from './effects.ts';
+import { CLOAK_OWN } from './energy.ts';
+import { createNade } from './grenades.ts';
 import { Kit } from './kit.ts';
-import { createWeapon, type WeaponModel } from './weapons.ts';
+import { createWeapon, CYLINDER_Y, type WeaponModel } from './weapons.ts';
 
-const SLEEVE: Record<Team, string> = { attackers: '#7c5f3a', defenders: '#44586a', none: '#5d6152' };
 const GLOVE = '#24262a';
+
+/** How far each weapon jumps back in metres, how fast it settles, and the size of its muzzle flash. */
+const FEEL: Record<WeaponId, { kick: number; settle: number; flash: number }> = {
+  rifle: { kick: 0.028, settle: 19, flash: 1 }, carbine: { kick: 0.021, settle: 21, flash: 0 }, smg: { kick: 0.018, settle: 19, flash: 0.8 },
+  dmr: { kick: 0.062, settle: 12, flash: 1.2 }, sniper: { kick: 0.09, settle: 9, flash: 1.5 }, shotgun: { kick: 0.08, settle: 9, flash: 1.5 },
+  lmg: { kick: 0.025, settle: 17, flash: 1.2 }, pistol: { kick: 0.035, settle: 19, flash: 0.75 }, autopistol: { kick: 0.024, settle: 21, flash: 0.7 },
+  revolver: { kick: 0.1, settle: 9.5, flash: 1.25 }, knife: { kick: 0, settle: 19, flash: 0 },
+};
 
 /** Gloved hand with its palm around the origin, and a separate forearm running from the wrist along +Z. */
 function hand(side: 1 | -1, sleeve: string): { hand: Group; arm: Group } {
@@ -40,6 +49,17 @@ const ease = (t: number): number => t * t * (3 - 2 * t);
 const window = (t: number, a: number, c: number, d: number, b: number): number =>
   t <= a || t >= b ? 0 : t < c ? ease((t - a) / (c - a)) : t > d ? ease((b - t) / (b - d)) : 1;
 
+/** The throwing hand at each moment, in front of the camera: position and rotation. */
+const PITCH: { t: number; p: [number, number, number]; r: [number, number, number] }[] = [
+  { t: 0, p: [0.2, -0.3, -0.3], r: [0.2, 0, 0] }, { t: 0.17, p: [0.185, -0.105, -0.36], r: [0.25, 0.1, 0.15] }, { t: 0.29, p: [0.25, 0.015, -0.24], r: [0.95, 0.15, -0.1] },
+  { t: 0.4, p: [0.14, 0.03, -0.46], r: [-0.35, 0.1, 0.1] }, { t: 0.52, p: [0.035, -0.14, -0.5], r: [-1.05, 0.2, 0.3] }, { t: 0.7, p: [0.09, -0.36, -0.34], r: [-0.8, 0, 0.1] },
+];
+const RELEASE = 1 - THROW.release / THROW.seconds;
+/** Hinge the revolver's cylinder swings out on, and the pivot of its hammer. */
+const CRANE = { x: -0.011, y: 0.004 }, HAMMER = new Vector3(0, 0.03, 0.02);
+
+const to = new Vector3(), rot = new Quaternion(), turn = new Quaternion(), euler = new Euler(), box = new Box3(), inv = new Matrix4(), mat = new Matrix4();
+
 /** The first-person weapon, drawn in its own scene so it never pokes through walls. */
 export class ViewModel {
   readonly scene = new Scene();
@@ -52,7 +72,10 @@ export class ViewModel {
   private left: Object3D | null = null;
   private armR: Object3D | null = null;
   private armL: Object3D | null = null;
-  private team: Team | null = null;
+  private sleeve = '';
+  private readonly nades = new Map<NadeId, Object3D>();
+  /** Where the left hand takes hold of the magazine being changed. */
+  private readonly grip = { of: null as Object3D | null, at: new Vector3() };
   private readonly sun = new DirectionalLight('#fff', 2);
   private readonly hemi = new HemisphereLight('#cfe0f0', '#6b5d4c', 1);
   private readonly flashLight = new PointLight('#ffb765', 0, 3);
@@ -75,13 +98,15 @@ export class ViewModel {
     this.sun.color.set(def.sky.sunColor); this.hemi.color.set(def.sky.ambient); this.hemi.groundColor.set(def.sky.ground);
   }
 
-  fire(time: number, id: WeaponId): void { this.fireFlash.at = time; this.fireFlash.size = id === 'shotgun' || id === 'sniper' ? 1.5 : id === 'pistol' ? 0.75 : id === 'smg' ? 0.8 : 1; }
+  /** Suppressed weapons have no flash. */
+  fire(time: number, id: WeaponId): void { if (FEEL[id].flash) { this.fireFlash.at = time; this.fireFlash.size = FEEL[id].flash; } }
 
-  private equip(id: WeaponId, team: Team): void {
-    if (this.team !== team) {
-      this.team = team;
+  private equip(id: WeaponId, sleeve: string): void {
+    if (this.sleeve !== sleeve) {
+      this.sleeve = sleeve;
+      this.nades.clear();
       for (const o of [this.right, this.left, this.armR, this.armL]) if (o) this.rig.remove(o);
-      const r = hand(1, SLEEVE[team]), l = hand(-1, SLEEVE[team]);
+      const r = hand(1, sleeve), l = hand(-1, sleeve);
       this.right = r.hand; this.armR = r.arm; this.left = l.hand; this.armL = l.arm;
       this.rig.add(this.right, this.left, this.armR, this.armL);
     }
@@ -101,10 +126,15 @@ export class ViewModel {
     return out.copy(this.current.muzzle).applyMatrix4(this.current.root.matrixWorld);
   }
 
-  update(dt: number, time: number, v: ViewWeapon, team: Team, mouse: { x: number; y: number }, light: { open: number; sun: boolean; dir: Vector3; intensity: number; ambient: number }, cam: Quaternion, aspect: number): void {
+  /** `sleeve` is the colour of the player's clothes. Under Phantom the arms and weapon fade to a shimmer. */
+  update(
+    dt: number, time: number, v: ViewWeapon, sleeve: string, cloaked: boolean, mouse: { x: number; y: number },
+    light: { open: number; sun: boolean; dir: Vector3; intensity: number; ambient: number }, cam: Quaternion, aspect: number,
+  ): void {
     this.rig.visible = v.visible;
     if (!v.visible) return;
-    this.equip(v.id, team);
+    this.equip(v.id, sleeve);
+    this.scene.overrideMaterial = cloaked ? CLOAK_OWN : null;
     const m = this.current!, def = WEAPONS[v.id], ads = v.ads, free = 1 - ads;
     this.camera.aspect = aspect; this.camera.fov = 54 - ads * 6; this.camera.updateProjectionMatrix();
 
@@ -112,7 +142,7 @@ export class ViewModel {
     const k = 1 - Math.exp(-dt * 7);
     this.lit += ((light.sun ? 1 : 0) - this.lit) * k; this.open += (light.open - this.open) * k;
     this.sun.intensity = light.intensity * 0.9 * this.lit;
-    this.sun.position.copy(light.dir).applyQuaternion(cam.clone().invert());
+    this.sun.position.copy(light.dir).applyQuaternion(rot.copy(cam).invert());
     this.hemi.intensity = light.ambient * (0.6 + this.open * 1.2);
 
     // Mouse lag.
@@ -126,13 +156,24 @@ export class ViewModel {
     const air = v.grounded ? 0 : 0.012;
     const dip = Math.max(0, 1 - (time - v.landAt) / 0.28);
 
-    const since = time - v.shotAt, gun = v.id !== 'knife';
-    const punch = { rifle: 0.028, smg: 0.018, sniper: 0.09, shotgun: 0.08, pistol: 0.035, knife: 0 }[v.id];
-    const kick = gun ? Math.exp(-since * (v.id === 'sniper' || v.id === 'shotgun' ? 9 : 19)) * punch : 0;
+    const since = time - v.shotAt, gun = v.id !== 'knife', small = isSecondary(v.id), feel = FEEL[v.id];
+    const kick = Math.exp(-since * feel.settle) * feel.kick;
 
     const p = this.rig;
     p.position.set(lerp(m.hip.x, 0, ads) + bx + sx, lerp(m.hip.y, -m.sightY, ads) + by + sy + idle - Math.sin(dip * Math.PI) * 0.02 - air * free, lerp(m.hip.z, m.adsZ, ads) + kick * (1 - ads * 0.45));
     p.rotation.set(kick * (1.1 - ads * 0.75) - sy * 0.8, sx * 1.2 + free * 0.035, bx * 1.6 * free + sx * 1.5);
+
+    // Sprinting: a long gun is carried across the chest, a sidearm low with its muzzle up. Both pump with each step.
+    const dash = ease(clamp(v.sprint, 0, 1)) * free;
+    if (dash > 0) {
+      const step = Math.sin(v.bob), lift = Math.abs(Math.cos(v.bob)), long = gun && !small;
+      p.position.x += dash * ((long ? -0.045 : -0.02) + step * 0.026);
+      p.position.y += dash * (-0.05 - lift * 0.026);
+      p.position.z += dash * (small ? 0.07 : 0.05);
+      p.rotation.x += dash * ((small ? 0.62 : gun ? -0.12 : -0.35) + lift * 0.09);
+      p.rotation.y += dash * ((small ? 0.35 : gun ? 0.92 : 0.3) + step * 0.09);
+      p.rotation.z += dash * ((small ? 0.1 : gun ? 0.34 : 0.2) + step * 0.05);
+    }
 
     // Drawing the weapon swings it up from below.
     const draw = ease(clamp(v.draw, 0, 1));
@@ -141,12 +182,13 @@ export class ViewModel {
     const hr = this.right!, hl = this.left!;
     hr.position.copy(m.gripR); hr.rotation.set(0.28, 0, 0);
     hl.position.copy(m.gripL);
-    if (gun && v.id !== 'pistol') hl.rotation.set(-0.1, 0.12, -1.15); else hl.rotation.set(0.25, 0.1, -0.25);
+    if (gun && !small) hl.rotation.set(-0.1, 0.12, -1.15); else hl.rotation.set(0.25, 0.1, -0.25);
     hl.visible = true;
     if (m.mag) { m.mag.position.set(0, 0, 0); m.mag.rotation.set(0, 0, 0); m.mag.visible = true; }
     if (m.action) m.action.position.z = 0;
 
     if (v.id === 'knife') this.animateKnife(v, since, p, hl);
+    else if (v.id === 'revolver') this.animateRevolver(v, m, since, p, hl);
     else {
       // Action cycling: automatics blur, manual weapons are worked by hand after each shot.
       if (m.action) {
@@ -155,20 +197,21 @@ export class ViewModel {
         if (v.id === 'sniper') {
           back = window(since, 0.5, 0.68, 0.76, 0.96);
           const reach = window(since, 0.34, 0.5, 0.98, 1.16);
-          hr.position.lerp(new Vector3(0.06, 0.05, 0.05 + back * m.actionTravel), reach); hr.rotation.z = -reach * 0.8;
+          hr.position.lerp(to.set(0.06, 0.05, 0.05 + back * m.actionTravel), reach); hr.rotation.z = -reach * 0.8;
           p.rotation.z += reach * 0.1 * free; p.rotation.x -= reach * 0.05;
         }
         m.action.position.z = back * m.actionTravel;
       }
       if (v.reload >= 0) this.animateReload(v, m, p, hl, def.perShell);
     }
+    this.animateThrow(v, p, hr);
 
     p.updateMatrixWorld();
     reach(p, this.armR!, hr, 1, 0.34, -0.52, 0.06);
     reach(p, this.armL!, hl, -1, -0.32, -0.54, -0.1);
 
     // Muzzle flash.
-    const f = time - this.fireFlash.at, on = f < 0.045 && gun;
+    const f = time - this.fireFlash.at, on = f < 0.045 && feel.flash > 0;
     this.flash.visible = on;
     if (on) { this.flash.position.copy(m.muzzle); this.flash.position.z -= 0.02; const s = this.fireFlash.size * (0.75 + ((this.fireFlash.at * 997) % 1) * 0.5) * (1 - ads * 0.35); this.flash.scale.setScalar(s); this.flash.rotation.z = (this.fireFlash.at * 131) % 6.28; }
     this.flashLight.intensity = on ? 1.6 : 0;
@@ -184,8 +227,9 @@ export class ViewModel {
       hl.position.set(lerp(-0.12, -0.01, feed), lerp(-0.2, -0.045, feed), lerp(0.08, -0.05, feed)); hl.rotation.set(-0.5, 0.4, -0.5);
       return;
     }
-    const tilt = window(t, 0, 0.16, 0.82, 1);
-    p.rotation.z += tilt * (v.id === 'pistol' ? 0.35 : 0.5); p.rotation.x += tilt * 0.22; p.position.y -= tilt * 0.035; p.position.x -= tilt * 0.03;
+    const small = isSecondary(v.id), tilt = window(t, 0, 0.16, 0.82, 1);
+    // The machine gun is fed from its left, so that is the side to turn up.
+    p.rotation.z += tilt * (v.id === 'lmg' ? -0.5 : small ? 0.35 : 0.5); p.rotation.y += tilt * (v.id === 'lmg' ? 0.2 : 0); p.rotation.x += tilt * 0.22; p.position.y -= tilt * 0.035; p.position.x -= tilt * 0.03;
     const out = clamp((t - 0.12) / 0.18, 0, 1), into = clamp((t - 0.42) / 0.16, 0, 1);
     const drop = into > 0 ? 1 - ease(into) : ease(out);
     if (m.mag) {
@@ -193,12 +237,73 @@ export class ViewModel {
       m.mag.position.set(0, -drop * 0.24, drop * (into > 0 ? 0.03 : 0.08)); m.mag.rotation.x = drop * 0.35;
       m.mag.visible = !(out >= 1 && into === 0);
     }
-    const seat = new Vector3(0, v.id === 'pistol' ? -0.13 : -0.13, v.id === 'pistol' ? 0.03 : -0.12);
-    const toMag = window(t, 0.06, 0.14, 0.62, 0.74);
-    hl.position.lerp(new Vector3(seat.x - 0.01, seat.y - drop * 0.24, seat.z + drop * 0.04), toMag);
+    const toMag = window(t, 0.06, 0.14, 0.62, 0.74), at = this.hold(m, small);
+    hl.position.lerp(to.set(at.x - 0.01, at.y - drop * 0.24, at.z + drop * 0.04), toMag);
     hl.rotation.z = lerp(hl.rotation.z, -0.2, toMag);
     const rack = window(t, 0.74, 0.82, 0.86, 0.92);
-    if (m.action && v.id !== 'sniper') { m.action.position.z = Math.max(m.action.position.z, rack * m.actionTravel); hl.position.lerp(new Vector3(0.0, 0.075, 0.0 + rack * m.actionTravel), window(t, 0.7, 0.78, 0.88, 0.97)); }
+    if (m.action && v.id !== 'sniper') { m.action.position.z = Math.max(m.action.position.z, rack * m.actionTravel); hl.position.lerp(to.set(0, 0.075, rack * m.actionTravel), window(t, 0.7, 0.78, 0.88, 0.97)); }
+  }
+
+  /** A magazine is held around its lower half, or from below when it sits inside the grip. */
+  private hold(m: WeaponModel, below: boolean): Vector3 {
+    const g = this.grip;
+    if (g.of === m.mag && m.mag) return g.at;
+    g.of = m.mag;
+    if (!m.mag) return g.at.set(0, -0.13, below ? 0.03 : -0.12);
+    m.mag.updateWorldMatrix(true, true);
+    inv.copy(m.mag.matrixWorld).invert();
+    const all = new Box3();
+    m.mag.traverse((o) => {
+      if (!(o instanceof Mesh)) return;
+      o.geometry.computeBoundingBox();
+      all.union(box.copy(o.geometry.boundingBox!).applyMatrix4(mat.multiplyMatrices(inv, o.matrixWorld)));
+    });
+    return g.at.set((all.min.x + all.max.x) / 2, below ? all.min.y - 0.008 : lerp(all.min.y, all.max.y, 0.4), below ? lerp(all.min.z, all.max.z, 0.65) : (all.min.z + all.max.z) / 2);
+  }
+
+  /** Muzzle up, cylinder out to the left, empties shaken loose, six fresh rounds in, and shut. */
+  private animateRevolver(v: ViewWeapon, m: WeaponModel, since: number, p: Object3D, hl: Object3D): void {
+    // The hammer falls with the shot. The thumb pulls it back again, which turns the cylinder too.
+    const cock = ease(clamp((since - 0.1) / 0.2, 0, 1)), t = v.reload;
+    if (m.action) { m.action.rotation.x = (cock - 1) * 0.62; m.action.position.copy(HAMMER).sub(to.copy(HAMMER).applyEuler(m.action.rotation)); }
+    p.rotation.x += Math.sin(cock * Math.PI) * 0.05;
+    let out = 0;
+    if (t >= 0) {
+      const tilt = window(t, 0, 0.13, 0.8, 1), shake = window(t, 0.26, 0.33, 0.35, 0.42);
+      out = window(t, 0.1, 0.22, 0.7, 0.8);
+      p.rotation.x += tilt * 0.42 + shake * 0.4; p.rotation.y += tilt * 0.32; p.rotation.z -= tilt * 0.5;
+      p.position.x -= tilt * 0.035; p.position.y += tilt * 0.035 + shake * 0.02;
+      // The free hand opens it, fetches the rounds from below, feeds them from behind and shuts it.
+      const fetch = window(t, 0.36, 0.45, 0.47, 0.56), busy = window(t, 0.06, 0.15, 0.78, 0.9);
+      hl.position.lerp(to.set(-0.07, -fetch * 0.24, 0.005 + window(t, 0.42, 0.5, 0.6, 0.68) * 0.035), busy);
+      hl.rotation.z = lerp(hl.rotation.z, 0.5, busy);
+    }
+    if (m.mag) {
+      // Turned around its own axis for the next chamber, then around the hinge for loading.
+      const spin = (cock - 1) * (Math.PI / 3) + out * 2.1, crane = out * 1.75;
+      to.set(CYLINDER_Y * Math.sin(spin) - CRANE.x, CYLINDER_Y * (1 - Math.cos(spin)) - CRANE.y, 0).applyAxisAngle(BACK, crane);
+      m.mag.position.set(to.x + CRANE.x, to.y + CRANE.y, 0); m.mag.rotation.z = spin + crane;
+    }
+  }
+
+  /** The gun drops out of the way in the left hand while the right one throws. */
+  private animateThrow(v: ViewWeapon, p: Object3D, hr: Object3D): void {
+    const t = v.throwing;
+    for (const n of this.nades.values()) n.visible = false;
+    if (t < 0) return;
+    const away = window(t, 0, 0.16, 0.66, 1), on = window(t, 0, 0.1, 0.7, 1);
+    p.position.x -= away * 0.09; p.position.y -= away * 0.15; p.position.z += away * 0.05;
+    p.rotation.x -= away * 0.2; p.rotation.y += away * 0.35; p.rotation.z += away * 0.55;
+    p.updateMatrixWorld();
+    let i = 0;
+    while (i < PITCH.length - 2 && t > PITCH[i + 1]!.t) i++;
+    const a = PITCH[i]!, b = PITCH[i + 1]!, k = ease(clamp((t - a.t) / (b.t - a.t), 0, 1));
+    hr.position.lerp(p.worldToLocal(to.set(lerp(a.p[0], b.p[0], k), lerp(a.p[1], b.p[1], k), lerp(a.p[2], b.p[2], k))), on);
+    rot.copy(p.quaternion).invert().multiply(turn.setFromEuler(euler.set(lerp(a.r[0], b.r[0], k), lerp(a.r[1], b.r[1], k), lerp(a.r[2], b.r[2], k))));
+    hr.quaternion.slerp(rot, on);
+    let n = this.nades.get(v.nade);
+    if (!n) { n = createNade(v.nade); n.position.set(-0.024, 0.016, -0.018); this.nades.set(v.nade, n); hr.add(n); }
+    n.visible = t < RELEASE;
   }
 
   private animateKnife(v: ViewWeapon, since: number, p: Object3D, hl: Object3D): void {
