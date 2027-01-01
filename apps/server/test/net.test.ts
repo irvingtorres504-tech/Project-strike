@@ -11,10 +11,10 @@ import { config } from '../src/config.ts';
 import { MemoryStore } from '../src/store.ts';
 
 let app: App, url: string;
-const opts: RoomOptions = { name: 'Sockets', isPrivate: true, map: 'industrial', mode: 'bomb', maxPlayers: 4, roundsToWin: 3, dmMinutes: 3 };
+const opts: RoomOptions = { name: 'Sockets', isPrivate: true, map: 'industrial', mode: 'bomb', maxPlayers: 4, roundsToWin: 3, dmMinutes: 3, hotspotGoal: 150 };
 
 beforeAll(async () => {
-  app = createApp({ ...config, rules: { warmupCountdownSeconds: 0.3, freezeSeconds: 0.3 } }, new MemoryStore(), null);
+  app = createApp({ ...config, rules: { warmupCountdownSeconds: 0.3, freezeSeconds: 0.3, prepSeconds: 0.3 } }, new MemoryStore(), null);
   await new Promise<void>((r) => app.http.listen(0, '127.0.0.1', r));
   url = `http://127.0.0.1:${(app.http.address() as AddressInfo).port}`;
 });
@@ -149,13 +149,45 @@ describe.concurrent('real socket clients', () => {
     a.close(); back.close();
   });
 
+  it('tells everyone in Impostor mode only what they may know, also in the answer to coming back', async () => {
+    const all = await Promise.all(['A', 'B', 'C'].map((n) => new Net(n).ready())) as [Net, Net, Net];
+    const { room, idx } = await all[0].ask<JoinResult>('room:create', { ...opts, mode: 'impostor' });
+    all[0].idx = idx;
+    await all[1].enter(room.code); await all[2].enter(room.code);
+    for (const n of all) { await n.ask('player:deploy'); n.play(); }
+    await wait(() => all.every((n) => n.events.some((e) => e.k === 'role') && n.state?.phase === Phase.Live));
+    const live = app.manager.rooms.get(room.code)!, player = (n: Net) => live.players.get(n.idx)!;
+    const killer = all.find((n) => player(n).role === 'impostor')!, [victim, witness] = all.filter((n) => n !== killer) as [Net, Net];
+    live.hurt(player(victim), player(killer), { raw: 999, health: 999, armor: 0 }, 'head', 'rifle', 1, 0);
+    await wait(() => killer.events.some((e) => e.k === 'kill') && witness.events.some((e) => e.k === 'kill'));
+    const token = witness.session.sessionToken;
+    witness.close();
+    const back = await new Net('C', { sessionToken: token }).ready(), { room: seen, resumed } = await back.enter(room.code);
+    expect(resumed).toBe(true);
+    for (const state of [seen, witness.state!]) {
+      expect(state.players.find((p) => p.idx === killer.idx)).toMatchObject({ role: null, kills: 0, headshots: 0, damage: 0 });
+      expect(state.players.find((p) => p.idx === victim.idx)).toMatchObject({ role: null, alive: true, deaths: 0 });
+      expect(state.players.find((p) => p.idx === back.idx)).toMatchObject({ role: 'innocent' });
+    }
+    expect(witness.events.filter((e) => e.k === 'kill')).toEqual([expect.objectContaining({ killer: 255, secret: true })]);
+    await wait(() => back.events.some((e) => e.k === 'role') && back.events.some((e) => e.k === 'world' && e.items.bodies.length === 1));
+    for (const n of [killer, victim, back]) n.close();
+  });
+
   it('answers bad requests with errors instead of crashing', async () => {
     const a = await new Net('Ana').ready();
     await expect(a.ask('room:join', 'NOPE9')).rejects.toThrow(/No room/);
     await expect(a.ask('room:join', { evil: true })).rejects.toThrow(/No room/);
     await expect(a.ask('player:deploy')).rejects.toThrow(/not in a room/);
     const { room } = await a.ask<JoinResult>('room:create', { ...opts, maxPlayers: 2 });
-    await expect(a.ask('player:loadout', 'nuke')).rejects.toThrow(/Unknown/);
+    const kit = { primary: 'lmg', secondary: 'revolver', ability: 'recon' };
+    for (const bad of ['nuke', null, 7, [], { ...kit, primary: 'pistol' }, { ...kit, primary: undefined }, { ...kit, secondary: 'knife' }, { ...kit, ability: 'dash' }, { ...kit, ability: { toString: 0 } }]) {
+      await expect(a.ask('player:loadout', bad)).rejects.toThrow(/Unknown/);
+    }
+    await a.ask('player:loadout', { ...kit, hp: 999 });
+    expect(app.manager.rooms.get(room.code)!.players.get(0)!.loadout).toEqual(kit);
+    // Refusals count against the rate limit, so give it a moment.
+    await new Promise((r) => setTimeout(r, 700));
     const raw = a.sock as unknown as Socket;
     for (const junk of [null, 'x', 42, {}, new ArrayBuffer(3), new Uint8Array(5000)]) raw.emit('in', junk);
     // An object that cannot become a number once ended the whole process.

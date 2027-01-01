@@ -1,9 +1,10 @@
 import { randomInt } from 'node:crypto';
 import {
-  DM, MAP_IDS, MAX_PLAYERS, MIN_PLAYERS, cleanName, Phase, RECONNECT, ROUND_WIN_OPTIONS, TICK_RATE,
+  cleanName, DM, GAME_MODES, HOTSPOT, IMPOSTOR, MAP_IDS, MAX_PLAYERS, MIN_PLAYERS, Phase, RECONNECT, ROUND_WIN_OPTIONS, TICK_RATE,
   type RoomOptions, type RoomSummary,
 } from '@strike/shared';
-import { Room, type MatchResult, type Rules } from './room.ts';
+import { Room, type MatchResult } from './room.ts';
+import type { Rules } from './rules.ts';
 
 // No 0/O, 1/I/L: codes get read aloud.
 const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -15,15 +16,18 @@ const pick = <T>(v: unknown, allowed: readonly T[], fallback: T): T => (allowed.
 /** Coerce untrusted room settings into a valid configuration. */
 export function sanitizeOptions(raw: unknown, base?: RoomOptions): RoomOptions {
   const o = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
-  const n = Number(o.maxPlayers);
+  const n = Number(o.maxPlayers), mode = pick(o.mode, GAME_MODES, base?.mode ?? 'bomb');
+  const seats = Number.isInteger(n) ? n : base?.maxPlayers ?? MAX_PLAYERS;
   return {
     name: o.name === undefined && base ? base.name : cleanName(o.name, 'Strike Room', 28),
     isPrivate: typeof o.isPrivate === 'boolean' ? o.isPrivate : base?.isPrivate ?? false,
     map: pick(o.map, MAP_IDS, base?.map ?? 'industrial'),
-    mode: pick(o.mode, ['bomb', 'deathmatch'] as const, base?.mode ?? 'bomb'),
-    maxPlayers: Number.isInteger(n) ? Math.max(MIN_PLAYERS, Math.min(MAX_PLAYERS, n)) : base?.maxPlayers ?? MAX_PLAYERS,
+    mode,
+    // A room too small for its mode would wait for players forever.
+    maxPlayers: Math.max(mode === 'impostor' ? IMPOSTOR.minPlayers : MIN_PLAYERS, Math.min(MAX_PLAYERS, seats)),
     roundsToWin: pick(o.roundsToWin, ROUND_WIN_OPTIONS, base?.roundsToWin ?? 5),
     dmMinutes: pick<number>(o.dmMinutes, DM.minuteOptions, base?.dmMinutes ?? 5),
+    hotspotGoal: pick<number>(o.hotspotGoal, HOTSPOT.goalOptions, base?.hotspotGoal ?? 150),
   };
 }
 

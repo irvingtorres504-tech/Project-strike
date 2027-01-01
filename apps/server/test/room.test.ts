@@ -1,58 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import {
-  bodyHeight, Btn, decodeSnapshot, moveAxis, Phase, TICK_RATE,
-  type GameEvent, type RoomOptions, type Snapshot, type Team,
-} from '@strike/shared';
-import type { Player, Sink } from '../src/game/player.ts';
-import { Room, type MatchResult, type Rules } from '../src/game/room.ts';
+import { bodyHeight, Btn, moveAxis, Phase, type GameEvent } from '@strike/shared';
 import { RoomManager, sanitizeOptions } from '../src/game/manager.ts';
-
-const base: RoomOptions = { name: 'T', isPrivate: false, map: 'industrial', mode: 'bomb', maxPlayers: 10, roundsToWin: 3, dmMinutes: 3 };
-const quick: Partial<Rules> = { freezeSeconds: 0.2, liveSeconds: 8, bombSeconds: 4, endSeconds: 0.2, matchEndSeconds: 0.5, warmupCountdownSeconds: 0.2, plantSeconds: 0.5, defuseSeconds: 0.5 };
-
-/** A scripted participant: feeds commands in, collects everything the server sends back. */
-class Bot {
-  events: GameEvent[] = [];
-  snap: Snapshot | null = null;
-  buttons = 0; yaw = 0; pitch = 0; seq = 0;
-  p!: Player;
-  readonly sink: Sink = {
-    send: (event, ...args) => { if (event === 'ev') this.events.push(...(args[0] as unknown as GameEvent[])); },
-    sendVolatile: (_event, ...args) => { this.snap = decodeSnapshot(args[0] as unknown as ArrayBuffer); },
-  };
-  constructor(readonly room: Room, readonly name: string) {}
-  join(team?: Team): this {
-    this.p = this.room.join(`guest-${this.name}`, this.name, this.sink)!;
-    if (team) this.room.setTeam(this.p, team);
-    this.room.deploy(this.p);
-    return this;
-  }
-  send(): void {
-    this.p.enqueue([{ seq: ++this.seq, buttons: this.buttons, yaw: this.yaw, pitch: this.pitch, viewTick: this.room.tick }]);
-  }
-  put(x: number, z: number, y = 0): void { Object.assign(this.p.sim, { x, y, z, vx: 0, vy: 0, vz: 0, grounded: true }); }
-  lookAt(o: Bot, height = 1.2): void {
-    const dx = o.p.sim.x - this.p.sim.x, dz = o.p.sim.z - this.p.sim.z;
-    this.yaw = Math.atan2(-dx, -dz);
-    this.pitch = Math.atan2(o.p.sim.y + height - (this.p.sim.y + 1.64), Math.hypot(dx, dz));
-  }
-  got(k: GameEvent['k']): GameEvent[] { return this.events.filter((e) => e.k === k); }
-}
-
-function run(room: Room, seconds: number, bots: Bot[], each?: () => void): void {
-  for (let i = 0; i < seconds * TICK_RATE; i++) { each?.(); for (const b of bots) if (b.p.connected) b.send(); room.step(); }
-}
-function until(room: Room, bots: Bot[], cond: () => boolean, max = 30): void {
-  for (let i = 0; i < max * TICK_RATE; i++) { if (cond()) return; for (const b of bots) if (b.p.connected) b.send(); room.step(); }
-  throw new Error('condition never met');
-}
-
-function duel(rules: Partial<Rules> = quick, opts: Partial<RoomOptions> = {}) {
-  const room = new Room('TEST', { ...base, ...opts }, rules);
-  const a = new Bot(room, 'Ana').join('attackers'), d = new Bot(room, 'Dan').join('defenders');
-  const bots = [a, d];
-  return { room, a, d, bots, live: () => until(room, bots, () => room.phase === Phase.Live) };
-}
+import { Room, type MatchResult } from '../src/game/room.ts';
+import { base, Bot, duel, quick, run, until } from './bot.ts';
 
 describe('bomb mode', () => {
   it('stays in warm-up alone and starts when both sides are present', () => {
@@ -161,7 +111,7 @@ describe('bomb mode', () => {
     // A new setting is for the next match: it must not move the side swap of this one.
     until(room, bots, () => room.round === 1);
     room.configure({ ...room.options, roundsToWin: 8 });
-    expect(room.state()).toMatchObject({ goal: 3, roundsToWin: 8 });
+    expect(room.state(a.p)).toMatchObject({ goal: 3, roundsToWin: 8 });
     const sides: string[] = [];
     let seen = 0;
     until(room, bots, () => {
@@ -410,7 +360,7 @@ describe('deathmatch', () => {
 describe('room manager', () => {
   it('sanitizes options, lists only public rooms and isolates crashes', () => {
     expect(sanitizeOptions({ name: '<x>', maxPlayers: 900, map: '../etc', mode: 1, roundsToWin: 4 }))
-      .toEqual({ name: 'x', isPrivate: false, map: 'industrial', mode: 'bomb', maxPlayers: 10, roundsToWin: 5, dmMinutes: 5 });
+      .toEqual({ name: 'x', isPrivate: false, map: 'industrial', mode: 'bomb', maxPlayers: 10, roundsToWin: 5, dmMinutes: 5, hotspotGoal: 150 });
     const m = new RoomManager(3);
     const open = m.create({ ...base })!, hidden = m.create({ ...base, isPrivate: true })!;
     new Bot(open, 'x').join(); new Bot(hidden, 'y').join();

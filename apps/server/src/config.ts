@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { Rules } from './game/room.ts';
+import type { Rules } from './game/rules.ts';
 
 const num = (key: string): number | undefined => {
   const raw = process.env[key];
@@ -23,9 +23,14 @@ function rules(): Partial<Rules> {
   const set: [keyof Rules, string][] = [
     ['freezeSeconds', 'FREEZE_SECONDS'], ['liveSeconds', 'ROUND_SECONDS'], ['bombSeconds', 'BOMB_SECONDS'],
     ['endSeconds', 'ROUND_END_SECONDS'], ['matchEndSeconds', 'MATCH_END_SECONDS'], ['warmupCountdownSeconds', 'COUNTDOWN_SECONDS'],
-    ['dmSeconds', 'DM_SECONDS'],
+    ['dmSeconds', 'DM_SECONDS'], ['zoneSeconds', 'HOTSPOT_MOVE_SECONDS'], ['hotspotSeconds', 'HOTSPOT_LIMIT_SECONDS'],
+    ['prepSeconds', 'IMPOSTOR_PREP_SECONDS'], ['impostorSeconds', 'IMPOSTOR_ROUND_SECONDS'], ['impostorMinPlayers', 'IMPOSTOR_MIN_PLAYERS'],
+    ['firstCrateSeconds', 'CRATE_FIRST_SECONDS'], ['crateSeconds', 'CRATE_EVERY_SECONDS'],
   ];
-  return Object.fromEntries(set.map(([k, env]) => [k, num(env)]).filter(([, v]) => v !== undefined)) as Partial<Rules>;
+  const out = Object.fromEntries(set.map(([k, env]) => [k, num(env)]).filter(([, v]) => v !== undefined)) as Partial<Rules>;
+  // Alone, every round would be over before it began.
+  if ((out.impostorMinPlayers ?? 2) < 2) throw new Error('Environment variable IMPOSTOR_MIN_PLAYERS must be at least 2');
+  return out;
 }
 
 export const config = {

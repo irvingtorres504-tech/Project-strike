@@ -1,6 +1,6 @@
 import {
   createSim, lerp, lerpAngle, SNAPSHOT_EVERY,
-  type Cmd, type GameEvent, type Pose, type PlayerSim, type PrimaryId, type ServerToClient, type Team,
+  type Cmd, type GameEvent, type Loadout, type Pose, type PlayerSim, type Role, type ServerToClient, type Team,
 } from '@strike/shared';
 
 /** Where a player's outgoing messages go. A live socket in production, a stub in tests. */
@@ -16,7 +16,8 @@ const HISTORY = 64;
 
 export class Player {
   team: Team = 'none';
-  primary: PrimaryId = 'rifle';
+  /** Chosen in the menu. `sim` says what is really being carried. */
+  loadout: Loadout = { primary: 'rifle', secondary: 'pistol', ability: 'overdrive' };
   sim: PlayerSim = createSim();
   yaw = 0;
   pitch = 0;
@@ -30,15 +31,29 @@ export class Player {
   spawnId = 0;
   spawnYaw = 0;
   respawnAt = 0;
+  /** Nothing can hurt this player before this tick. */
   shieldUntil = 0;
+  /** Damage an Aegis shield can still take, and when it fades. */
+  overshield = 0;
+  overshieldUntil = 0;
+  /** Under Phantom until this tick. */
+  cloakUntil = 0;
 
   kills = 0;
   deaths = 0;
   assists = 0;
   damage = 0;
   headshots = 0;
+  score = 0;
   ping = 0;
   readonly damageFrom = new Map<number, number>();
+
+  /* Impostor mode */
+  role: Role | null = null;
+  /** The body was identified, so everybody knows. */
+  exposed = false;
+  /** Offline for so long that the character was taken away. Holds until the next spawn. */
+  absent = false;
 
   /* Input pipeline */
   queue: Cmd[] = [];
@@ -46,9 +61,16 @@ export class Player {
   credit = 0;
   starved = 0;
   buffering = true;
+  /** Buttons of the previous command, to act once per press. */
+  buttons = 0;
+  /** Earliest tick for the next drop or swap. */
+  handsFree = 0;
 
   disconnectedAt = 0;
   readonly outbox: GameEvent[] = [];
+  /** Has yet to be told what lies around, or how the roster looks to them alone. */
+  needsWorld = false;
+  needsRoster = false;
 
   private readonly hist = new Float32Array(HISTORY * 5);
   private histFrom = 0;
@@ -66,11 +88,23 @@ export class Player {
     this.credit = Math.min(this.credit, 10);
     this.starved = 0;
     this.buffering = true;
+    this.buttons = 0;
     this.outbox.length = 0;
+    this.needsWorld = true;
   }
 
+  /** A new match: scores and the streak start over. */
   resetStats(): void {
-    this.kills = this.deaths = this.assists = this.damage = this.headshots = 0;
+    this.kills = this.deaths = this.assists = this.damage = this.headshots = this.score = 0;
+    this.sim.boost = 0;
+  }
+
+  /** Off the field. What was picked up or switched on is lost; the streak is a matter for the rules of the mode. */
+  down(): void {
+    this.alive = false;
+    this.using = false;
+    this.overshield = this.cloakUntil = this.shieldUntil = 0;
+    this.sim.charges = 0; this.sim.power = null; this.sim.powerN = 0;
   }
 
   /** Accept a decoded packet. Old and duplicate commands are ignored. */

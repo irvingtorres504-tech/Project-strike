@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { Server, type Socket } from 'socket.io';
 import {
-  cleanCode, cleanName, decodeCmds, isPrimary, PROTOCOL_VERSION,
+  cleanCode, cleanName, decodeCmds, isAbility, isPrimary, isSecondary, PROTOCOL_VERSION,
   type Ack, type ClientToServer, type JoinResult, type ServerToClient, type Team,
 } from '@strike/shared';
 import type { AuthProvider } from './auth.ts';
@@ -121,7 +121,8 @@ export function attachNet(http: HttpServer, manager: RoomManager, opts: NetOptio
       sendVolatile: (event, ...args) => {
         const { writeBuffer } = socket.conn as unknown as { writeBuffer: unknown[] };
         if (writeBuffer.length < 8) socket.emit(event, ...args);
-      },    };
+      },
+    };
 
     const control = new Bucket(20, 6);
     const input = new Bucket(120, 70);
@@ -160,7 +161,7 @@ export function attachNet(http: HttpServer, manager: RoomManager, opts: NetOptio
       if (!room) throw new Failure('No room with that code. It may have closed.');
       if (session.room === room && session.player && room.players.get(session.player.idx) === session.player) {
         room.resume(session.player, sink);
-        return { room: room.state(), idx: session.player.idx, resumed: true };
+        return { room: room.state(session.player), idx: session.player.idx, resumed: true };
       }
       if (room.full) throw new Failure('That room is full.');
       leaveRoom();
@@ -168,7 +169,7 @@ export function attachNet(http: HttpServer, manager: RoomManager, opts: NetOptio
       if (!p) throw new Failure('That room is full.');
       session.room = room;
       session.player = p;
-      return { room: room.state(), idx: p.idx, resumed: false };
+      return { room: room.state(p), idx: p.idx, resumed: false };
     };
 
     const seat = (): { room: Room; player: Player } => {
@@ -210,10 +211,12 @@ export function attachNet(http: HttpServer, manager: RoomManager, opts: NetOptio
       if (err) throw new Failure(err);
       return player.team;
     }));
-    socket.on('player:loadout', (primary, cb) => reply(cb, () => {
-      if (!isPrimary(primary)) throw new Failure('Unknown weapon.');
+    socket.on('player:loadout', (raw, cb) => reply(cb, () => {
+      const { primary, secondary, ability } = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
+      if (!isPrimary(primary) || !isSecondary(secondary)) throw new Failure('Unknown weapon.');
+      if (!isAbility(ability)) throw new Failure('Unknown ability.');
       const { room, player } = seat();
-      room.setLoadout(player, primary);
+      room.setLoadout(player, { primary, secondary, ability });
       return null;
     }));
     socket.on('player:deploy', (cb) => reply(cb, () => {

@@ -1,62 +1,73 @@
 import {
-  ARMOR_MAX, bodyHeight, BombState, bombAction, Btn, computeDamage, createSim, DM, encodeSnapshot, eyeHeight, HEALTH_MAX,
-  heldWeapon, KNIFE_HEAVY, loadMap, MAX_REWIND_TICKS, moveAxis, pelletDirs, Phase, phaseAllows, PLAYER, rayPlayer,
-  RECONNECT, ROUND, SNAPSHOT_EVERY, stepPlayer, TICK_RATE, viewDir, weaponIndex, WEAPONS,
-  type BombSnap, type Cmd, type GameEvent, type HitZone, type LoadedMap, type RemoteSnap, type RoomOptions, type RoomState,
-  type RoomSummary, type RoundReason, type Shot, type Spawn, type Team, type Vec3, type WeaponId,
+  ARMOR_MAX, bodyHeight, BombState, Btn, clamp, computeDamage, createSim, DM, encodeSnapshot, eyeOf, giveWeapon, HEALTH_MAX,
+  heldWeapon, HOTSPOT, isRoundMode, isTeamMode, KNIFE_HEAVY, loadMap, loseWeapon, MAX_PLAYERS, MAX_REWIND_TICKS, moveAxis, pelletDirs, Phase, phaseAllows,
+  PLAYER, rayPlayer, RECONNECT, SNAPSHOT_EVERY, stepPlayer, STREAK_KILLS, viewDir, weaponIndex, WEAPONS,
+  type BombSnap, type Cause, type Cmd, type GameEvent, type GameMode, type HitZone, type LoadedMap, type Loadout, type RemoteSnap, type RoomOptions,
+  type RoomState, type RoomSummary, type RosterEntry, type Shot, type Team, type Vec3, type WeaponDef,
 } from '@strike/shared';
+import { BombMode } from './bomb.ts';
+import { DeathmatchMode } from './deathmatch.ts';
+import { HotspotMode } from './hotspot.ts';
+import { ImpostorMode } from './impostor.ts';
+import { Items } from './items.ts';
+import type { Mode } from './mode.ts';
 import { Player, type Sink } from './player.ts';
-
-export interface Rules {
-  freezeSeconds: number;
-  liveSeconds: number;
-  bombSeconds: number;
-  endSeconds: number;
-  matchEndSeconds: number;
-  warmupCountdownSeconds: number;
-  plantSeconds: number;
-  defuseSeconds: number;
-  /** Overrides the room's deathmatch length when set. */
-  dmSeconds?: number;
-}
+import { Powers } from './powers.ts';
+import { DEFAULT_RULES, NOBODY, r2, secs, type Rules } from './rules.ts';
 
 export interface MatchPlayerResult { guestId: string; name: string; kills: number; deaths: number; won: boolean }
 export interface MatchResult { mode: string; map: string; players: MatchPlayerResult[] }
 
-const secs = (s: number): number => Math.round(s * TICK_RATE);
-const NOBODY = 255;
+/** Who set off something that does harm later. They may change sides, die or leave before it does. */
+export interface Source { owner: Player; team: Team }
+/** One blow: all of it, which is what an Aegis shield takes, and how it splits between health and armor without one. */
+export interface Damage { raw: number; health: number; armor: number }
 
-/** One isolated match: its own players, world state, clock and rules. */
+const MODES: Record<GameMode, new (room: Room) => Mode> = { bomb: BombMode, deathmatch: DeathmatchMode, hotspot: HotspotMode, impostor: ImpostorMode };
+const NO_BOMB: BombSnap = { state: BombState.None, carrier: NOBODY, x: 0, y: 0, z: 0, timer: 0, progress: 0, actor: NOBODY };
+/** Enemies under Phantom are not even sent to clients further away than this. */
+const CLOAK_RANGE = 12;
+/** Keys that act once per press inside the simulation. */
+const ONCE = Btn.Nade | Btn.NadeNext | Btn.Ability | Btn.Power;
+
+const blow = (def: WeaponDef, base: number, zone: HitZone, distance: number, armor: number): Damage =>
+  ({ raw: computeDamage(def, base, zone, distance, 0).health, ...computeDamage(def, base, zone, distance, armor) });
+
+/** One isolated match: its own players, world state, clock and combat. The rules of play are up to its mode. */
 export class Room {
   readonly players = new Map<number, Player>();
   map: LoadedMap;
   hostIdx = 0;
   tick = 0;
   phase: Phase = Phase.Warmup;
+  /** Tick at which the phase ends, or 0 when it has no limit. */
+  phaseEnd = 0;
   scoreA = 0;
   scoreD = 0;
   round = 0;
-  /** Rounds that win the match being played, fixed when it starts. */
-  private goal = 0;
+  /** Rounds or points that win the match being played, fixed when it starts. */
+  goal = 0;
   /** Tick at which the last connected player went away, or 0. */
   emptySince = 0;
   onMatchEnd: (r: MatchResult) => void = () => {};
 
-  private phaseEnd = 0;
-  private readonly rules: Rules;
-  private readonly bomb: BombSnap & { planter: number; blockedPicker: number; blockedUntil: number } = {
-    state: BombState.None, carrier: NOBODY, x: 0, y: 0, z: 0, timer: 0, progress: 0, actor: NOBODY,
-    planter: NOBODY, blockedPicker: NOBODY, blockedUntil: 0,
-  };
-  private actionTicks = 0;
+  readonly rules: Rules;
+  mode: Mode;
+  readonly items = new Items(this);
+  readonly powers = new Powers(this);
   private dirty = true;
   /** Send the roster ahead of this tick's events, so clients read them with current teams. */
   private urgent = false;
+  private ids = 0;
 
   constructor(readonly code: string, public options: RoomOptions, rules: Partial<Rules> = {}) {
-    this.rules = { ...ROUND, ...rules };
+    this.rules = { ...DEFAULT_RULES, ...rules };
     this.map = loadMap(options.map);
+    this.mode = new MODES[options.mode](this);
   }
+
+  /** Numbers for things in the world: never reused within a room. */
+  nextId(): number { return ++this.ids; }
 
   /* ================================================================ */
   /* Membership                                                        */
@@ -65,21 +76,30 @@ export class Room {
   get connectedCount(): number { return this.list().filter((p) => p.connected).length; }
   get full(): boolean { return this.players.size >= this.options.maxPlayers; }
 
-  private list(): Player[] { return [...this.players.values()]; }
+  list(): Player[] { return [...this.players.values()]; }
+  deployed(team?: Team): Player[] {
+    return this.list().filter((p) => p.deployed && (team === undefined || p.team === team));
+  }
 
   join(guestId: string, name: string, sink: Sink): Player | null {
     if (this.full) return null;
-    let idx = 0;
-    while (this.players.has(idx)) idx++;
-    const p = new Player(idx, guestId, this.uniqueName(name), sink);
+    const p = new Player(this.freeSeat(), guestId, this.uniqueName(name), sink);
     p.resetNet(sink);
-    this.players.set(idx, p);
-    if (this.connectedCount === 1) this.hostIdx = idx;
+    this.players.set(p.idx, p);
+    if (this.connectedCount === 1) this.hostIdx = p.idx;
     this.emptySince = 0;
     // Everyone starts on the smaller side; the lobby lets them switch.
     this.setTeam(p, 'auto');
     this.dirty = true;
     return p;
+  }
+
+  /** The lowest free number. Bodies are known by theirs, so one that still lies on the map is the last to be given away. */
+  private freeSeat(): number {
+    const free = Array.from({ length: MAX_PLAYERS }, (_, i) => i).filter((i) => !this.players.has(i));
+    const idx = free.find((i) => !this.items.bodies.some((b) => b.victim === i)) ?? free[0]!;
+    this.items.removeBodyOf(idx);
+    return idx;
   }
 
   private uniqueName(name: string, self?: Player): string {
@@ -108,6 +128,7 @@ export class Room {
 
   resume(p: Player, sink: Sink): void {
     p.resetNet(sink);
+    this.mode.tellRole?.(p);
     this.emptySince = 0;
     if (!this.players.get(this.hostIdx)?.connected) this.hostIdx = p.idx;
     this.dirty = true;
@@ -116,8 +137,10 @@ export class Room {
   leave(p: Player): void {
     // The seat may have expired and gone to someone else since.
     if (this.players.get(p.idx) !== p) return;
-    this.removeBody(p);
+    this.takeAway(p);
     this.players.delete(p.idx);
+    // Whoever sits here next has not earned any assists.
+    for (const q of this.players.values()) q.damageFrom.delete(p.idx);
     this.afterDeparture(p);
     this.dirty = true;
   }
@@ -130,20 +153,28 @@ export class Room {
     if (this.connectedCount === 0) this.emptySince = this.tick || 1;
   }
 
+  /** Remove the character of somebody who is gone, leaving their gun behind. */
+  private takeAway(p: Player): void {
+    if (p.alive) this.items.dropFrom(p);
+    this.removeBody(p);
+  }
+
   private removeBody(p: Player): void {
     if (!p.alive) return;
-    p.alive = false;
-    p.using = false;
-    this.dropBombIfCarried(p);
+    p.down();
+    this.mode.onDown?.(p);
   }
 
   teamSize(team: Team, except?: Player): number {
     return this.list().filter((p) => p.team === team && p !== except).length;
   }
 
+  /** Before the first shot counts: kit and sides can still change freely. */
+  private get early(): boolean { return this.phase === Phase.Warmup || this.phase === Phase.Countdown || this.phase === Phase.Freeze; }
+
   /** Returns an error message, or null on success. */
   setTeam(p: Player, wanted: Team | 'auto'): string | null {
-    if (this.options.mode === 'deathmatch') { p.team = 'none'; this.dirty = true; return null; }
+    if (!isTeamMode(this.options.mode)) { p.team = 'none'; this.dirty = true; return null; }
     const a = this.teamSize('attackers', p), d = this.teamSize('defenders', p);
     let team: Team;
     if (wanted === 'auto' || wanted === 'none') {
@@ -158,35 +189,32 @@ export class Room {
     this.removeBody(p);
     p.team = team;
     this.dirty = true;
-    if (p.deployed && wasAlive && (this.phase === Phase.Warmup || this.phase === Phase.Countdown || this.phase === Phase.Freeze)) this.spawn(p);
+    if (p.deployed && wasAlive) {
+      if (this.early) this.spawn(p); else p.respawnAt = this.nextRespawn();
+    }
     return null;
   }
 
-  setLoadout(p: Player, primary: Player['primary']): void {
-    p.primary = primary;
+  setLoadout(p: Player, loadout: Loadout): void {
+    p.loadout = loadout;
     // Changing kit takes effect at once while nothing is at stake, otherwise on the next spawn.
-    const early = this.phase === Phase.Warmup || this.phase === Phase.Countdown || this.phase === Phase.Freeze
-      || this.tick < p.shieldUntil;
-    if (p.alive && early) {
-      const fresh = createSim(primary);
-      p.sim.primary = primary;
-      p.sim.mag = fresh.mag; p.sim.reserve = fresh.reserve;
-      p.sim.slot = 0; p.sim.reload = 0; p.sim.draw = WEAPONS[primary].drawTime;
+    if (!p.alive || !(this.early || this.tick < p.shieldUntil)) return;
+    const s = p.sim, { primary, secondary, ability } = loadout;
+    if (s.ability !== ability) { s.ability = ability; s.charges = 0; }
+    for (const [slot, w] of [[1, secondary], [0, primary]] as const) {
+      if (w === (slot ? s.secondary : s.primary)) continue;
+      loseWeapon(s, slot);
+      giveWeapon(s, w, WEAPONS[w].mag, WEAPONS[w].reserve, true);
     }
   }
 
   deploy(p: Player): void {
     if (p.deployed) return;
-    if (this.options.mode === 'bomb' && p.team === 'none') this.setTeam(p, 'auto');
-    p.deployed = true;
+    if (isTeamMode(this.options.mode) && p.team === 'none') this.setTeam(p, 'auto');
+    p.deployed = p.needsWorld = true;
     this.dirty = true;
-    if (this.canSpawnNow()) this.spawn(p);
+    if (isRoundMode(this.options.mode) ? this.early : this.phase !== Phase.MatchEnd) this.spawn(p);
     else p.respawnAt = 0;
-  }
-
-  private canSpawnNow(): boolean {
-    if (this.options.mode === 'deathmatch') return this.phase !== Phase.MatchEnd;
-    return this.phase === Phase.Warmup || this.phase === Phase.Countdown || this.phase === Phase.Freeze;
   }
 
   /** Host-only change of settings. A new map or mode sends everyone back to the lobby. */
@@ -194,11 +222,15 @@ export class Room {
     const restart = opts.map !== this.options.map || opts.mode !== this.options.mode;
     this.options = opts;
     if (restart) {
-      this.map = loadMap(opts.map);
       for (const p of this.players.values()) {
-        p.alive = false; p.deployed = false; p.using = false; p.team = 'none';
+        p.down();
+        p.deployed = false; p.team = 'none';
         p.resetStats();
       }
+      this.mode.reset();
+      this.map = loadMap(opts.map);
+      this.mode = new MODES[opts.mode](this);
+      this.powers.clear();
       this.resetMatch();
       for (const p of this.players.values()) this.setTeam(p, 'auto');
       this.broadcast({ k: 'notice', text: 'The host changed the match settings.' });
@@ -210,7 +242,8 @@ export class Room {
   /* State for clients                                                 */
   /* ================================================================ */
 
-  state(): RoomState {
+  /** The room as `viewer` may know it. In Impostor mode no two players know the same. */
+  state(viewer: Player): RoomState {
     return {
       ...this.options,
       code: this.code,
@@ -218,12 +251,17 @@ export class Room {
       scoreAttackers: this.scoreA,
       scoreDefenders: this.scoreD,
       round: this.round,
-      goal: this.phase >= Phase.Freeze && this.goal ? this.goal : this.options.roundsToWin,
+      goal: this.phase >= Phase.Freeze && this.goal ? this.goal : this.mode.target,
+      needs: this.options.mode === 'impostor' ? this.rules.impostorMinPlayers : 2,
       phase: this.phase,
-      players: this.list().map((p) => ({
-        idx: p.idx, name: p.name, team: p.team, kills: p.kills, deaths: p.deaths, assists: p.assists,
-        damage: p.damage, headshots: p.headshots, ping: p.ping, connected: p.connected, deployed: p.deployed, alive: p.alive,
-      })),
+      players: this.list().map((p) => {
+        const e: RosterEntry = {
+          idx: p.idx, name: p.name, team: p.team, kills: p.kills, deaths: p.deaths, assists: p.assists, damage: p.damage, headshots: p.headshots,
+          ping: p.ping, connected: p.connected, deployed: p.deployed, alive: p.alive, role: null, score: p.score,
+        };
+        this.mode.mask?.(e, p, viewer);
+        return e;
+      }),
     };
   }
 
@@ -232,40 +270,41 @@ export class Room {
     return { code: this.code, name, map, mode, players: this.players.size, maxPlayers, phase: this.phase };
   }
 
-  markDirty(): void { this.dirty = true; }
+  markDirty(urgent = false): void { this.dirty = true; this.urgent ||= urgent; }
 
-  private emit(p: Player, e: GameEvent): void { if (p.connected) p.outbox.push(e); }
-  private broadcast(e: GameEvent, except?: Player): void {
+  emit(p: Player, e: GameEvent): void { if (p.connected) p.outbox.push(e); }
+  broadcast(e: GameEvent, except?: Player): void {
     for (const p of this.players.values()) if (p !== except) this.emit(p, e);
   }
 
   private sendSnapshot(p: Player): void {
-    const teammates = p.team !== 'none';
     const others: RemoteSnap[] = [];
     for (const o of this.players.values()) {
       if (o === p || !o.alive) continue;
-      const s = o.sim;
+      const s = o.sim, mate = this.sameSide(p, o), cloaked = this.tick < o.cloakUntil;
+      if (cloaked && !mate && Math.hypot(s.x - p.sim.x, s.y - p.sim.y, s.z - p.sim.z) > CLOAK_RANGE) continue;
       others.push({
         idx: o.idx, alive: true, grounded: s.grounded, ads: s.ads > 0.5, reloading: s.reload > 0, using: o.using,
-        shielded: this.tick < o.shieldUntil,
+        shielded: this.tick < o.shieldUntil || o.overshield > 0, sprinting: s.sprint > 0.5, cloaked,
         x: s.x, y: s.y, z: s.z, yaw: o.yaw, pitch: o.pitch, crouch: s.crouch,
         weapon: weaponIndex(heldWeapon(s)),
-        hp: teammates && o.team === p.team ? o.hp : 255,
+        hp: mate ? o.hp : 255,
       });
     }
-    const b = this.bomb;
+    const b = this.mode.bomb ?? NO_BOMB, z = this.mode.zone;
     // Defenders never learn who carries the charge.
     const hideCarrier = b.state === BombState.Carried && p.team !== 'attackers';
     p.sink.sendVolatile('s', encodeSnapshot({
       tick: this.tick, ack: p.lastSeq, phase: this.phase,
-      timeLeft: this.phaseEnd ? Math.max(0, Math.min(65534, this.phaseEnd - this.tick)) : 65535,
+      timeLeft: this.phaseEnd ? clamp(this.phaseEnd - this.tick, 0, 65534) : 65535,
       self: {
         alive: p.alive, shielded: this.tick < p.shieldUntil, spawnId: p.spawnId, spawnYaw: p.spawnYaw,
-        hp: p.hp, armor: p.armor,
+        hp: p.hp, armor: p.armor, overshield: p.overshield, cloak: clamp(p.cloakUntil - this.tick, 0, 65535),
         respawn: !p.alive && p.respawnAt > this.tick ? p.respawnAt - this.tick : 0,
         sim: p.sim,
       },
       bomb: hideCarrier ? { ...b, carrier: NOBODY, x: 0, y: 0, z: 0 } : b,
+      zone: z ? { ...z, moves: Math.min(z.moves, 65535) } : null,
       others,
     }));
   }
@@ -279,16 +318,21 @@ export class Room {
     for (const p of this.players.values()) this.stepConnection(p);
     for (const p of this.players.values()) this.stepInputs(p);
     this.separatePlayers();
-    for (const p of this.players.values()) if (p.alive) p.record(this.tick);
-    this.stepBomb();
-    if (this.options.mode === 'bomb') this.stepBombMode(); else this.stepDeathmatch();
+    for (const p of this.players.values()) {
+      if (p.alive) p.record(this.tick);
+      if (this.tick >= p.overshieldUntil) p.overshield = 0;
+    }
+    this.powers.step();
+    this.items.step();
+    if (this.phase !== Phase.MatchEnd) this.mode.step();
+    else if (this.phaseOver) { this.resetMatch(); this.newWarmup(); }
     this.flush();
   }
 
   private stepConnection(p: Player): void {
     if (p.connected) return;
     const gone = this.tick - p.disconnectedAt;
-    if (p.alive && gone > secs(RECONNECT.bodySeconds)) { this.removeBody(p); this.dirty = true; }
+    if (!p.absent && gone > secs(RECONNECT.bodySeconds)) { p.absent = true; this.takeAway(p); this.dirty = true; }
     if (gone > secs(RECONNECT.slotSeconds)) this.leave(p);
   }
 
@@ -304,7 +348,10 @@ export class Room {
       p.buffering = true;
       // No input for a while (tab hidden, connection lost): keep gravity and timers running.
       if (p.starved > 15) {
-        this.runCmd(p, { seq: p.lastSeq, buttons: 0, yaw: p.yaw, pitch: p.pitch, viewTick: this.tick });
+        // Silence is not letting go: a key held through it is not a new press afterwards.
+        const { buttons } = p;
+        this.runCmd(p, { seq: p.lastSeq, buttons: buttons & ONCE, yaw: p.yaw, pitch: p.pitch, viewTick: this.tick });
+        p.buttons = buttons;
         p.credit = Math.max(0, p.credit - 1);
       }
       return;
@@ -327,13 +374,28 @@ export class Room {
 
   private runCmd(p: Player, c: Cmd): void {
     p.yaw = c.yaw; p.pitch = c.pitch;
-    const action = c.buttons & Btn.Use ? bombAction(this.map, p.team, p.idx, p.sim, this.bomb, this.phase) : null;
-    p.using = action !== null && (this.bomb.actor === NOBODY || this.bomb.actor === p.idx || this.actionTicks === 0);
-    if (c.buttons & Btn.Drop) this.throwBomb(p);
-    const ev = stepPlayer(this.map.move, p.sim, c, { ...phaseAllows(this.phase), busy: p.using }, p.idx);
-    if (ev.reloadStarted) this.broadcast({ k: 'reload', p: p.idx }, p);
-    if (ev.landed > 13) this.applyDamage(p, null, Math.round((ev.landed - 13) * 9), 0, 'legs', 'fall', 0, 0);
-    if (ev.shot && p.alive) this.fire(p, ev.shot, c.viewTick);
+    const pressed = c.buttons & ~p.buttons;
+    p.buttons = c.buttons;
+    p.using = false;
+    const charge = (c.buttons & Btn.Use) !== 0 && this.mode.useCharge?.(p) === true;
+    // Working on the charge keeps both hands full.
+    if (!p.using && this.tick >= p.handsFree && this.phase !== Phase.MatchEnd) {
+      if (pressed & Btn.Drop) { if (!this.mode.throwCharge?.(p)) this.items.dropHeld(p); }
+      else if (pressed & Btn.Use && !charge) this.items.use(p);
+    }
+
+    const ev = stepPlayer(this.map.move, p.sim, c, { ...phaseAllows(this.phase, this.options.mode), busy: p.using }, p.idx);
+    if (ev.reloadStarted && this.tick >= p.cloakUntil) this.broadcast({ k: 'reload', p: p.idx }, p);
+    if (ev.landed > 13) {
+      const dmg = Math.round((ev.landed - 13) * 9);
+      this.hurt(p, null, { raw: dmg, health: dmg, armor: 0 }, 'legs', 'fall', 0, 0);
+      if (!p.alive) return;
+    }
+    if (ev.throwStarted || ev.shot) p.shieldUntil = p.cloakUntil = 0;
+    if (ev.ability) this.powers.ability(p, ev.ability);
+    if (ev.power) this.powers.power(p, ev.power);
+    if (ev.threw) this.powers.throwNade(p, ev.threw);
+    if (ev.shot) this.fire(p, ev.shot, c.viewTick);
   }
 
   /** Nudge overlapping players apart. Small enough for clients to absorb as smoothing. */
@@ -356,29 +418,76 @@ export class Room {
     }
   }
 
+  /**
+   * Where something dropped by a player comes to rest. It travels as a crouched body would,
+   * so it always ends up where somebody can reach it.
+   */
+  settle(p: Player, dx = 0, dz = 0): Vec3 {
+    const at = { x: p.sim.x, y: p.sim.y, z: p.sim.z }, w = this.map.move, h = bodyHeight(1);
+    if (dx !== 0 || dz !== 0) {
+      moveAxis(w, at, h, 'y', PLAYER.stepHeight);
+      moveAxis(w, at, h, 'x', dx);
+      moveAxis(w, at, h, 'z', dz);
+    }
+    moveAxis(w, at, h, 'y', -20);
+    // Lie on the floor under the middle, unless that is far below the edge it hangs over.
+    const down = this.map.rays.raycast({ x: at.x, y: at.y + 0.5, z: at.z }, { x: 0, y: -1, z: 0 }, 1.7);
+    return { x: at.x, y: down ? at.y + 0.5 - down.t : at.y, z: at.z };
+  }
+
+  /** Height of the floor below a point. */
+  floorUnder(at: Vec3): number {
+    // A hair off, so a point right above the seam between two boxes does not fall through.
+    const h = this.map.rays.raycast({ x: at.x + 0.007, y: at.y + 0.05, z: at.z + 0.007 }, { x: 0, y: -1, z: 0 }, 200);
+    return h ? at.y + 0.05 - h.t : at.y;
+  }
+
   /* ================================================================ */
   /* Combat                                                            */
   /* ================================================================ */
 
-  private hostile(a: Player, b: Player): boolean {
-    return a !== b && b.alive && (this.options.mode === 'deathmatch' || a.team !== b.team);
+  sameSide(a: Player, b: Player): boolean { return isTeamMode(this.options.mode) && a.team === b.team; }
+
+  source(owner: Player): Source { return { owner, team: owner.team }; }
+  /** Who gets the credit: the owner, dead or alive, as long as they are still in the room. */
+  creditor(src: Source): Player | null { return this.players.get(src.owner.idx) === src.owner ? src.owner : null; }
+  /** Explosives and fire hurt enemies of whoever set them off, and themselves, but never teammates. */
+  harms(src: Source, p: Player): boolean {
+    return p.alive && (p === src.owner || !isTeamMode(this.options.mode) || p.team !== src.team);
+  }
+
+  /** Whether any part of a player is in the open as seen from a point: feet, chest or head. */
+  exposed(at: Vec3, p: Player): boolean {
+    const { x, y, z, crouch } = p.sim, h = bodyHeight(crouch), { rays } = this.map;
+    return rays.clear(at, { x, y: y + h * 0.65, z }) || rays.clear(at, { x, y: y + h - 0.1, z }) || rays.clear(at, { x, y: y + 0.15, z });
+  }
+
+  /** Hurt everyone in the open around a point, less the further away they are. */
+  blast(at: Vec3, src: Source, cause: Cause, b: { radius: number; damage: number; armorPen: number }, selfMult = 1): void {
+    for (const p of this.players.values()) {
+      const { x, y, z, crouch } = p.sim;
+      const d = Math.hypot(x - at.x, clamp(at.y, y, y + bodyHeight(crouch)) - at.y, z - at.z);
+      const raw = Math.round(b.damage * (1 - d / b.radius) * (p === src.owner ? selfMult : 1));
+      if (raw <= 0 || !this.harms(src, p) || !this.exposed(at, p)) continue;
+      const through = p.armor > 0 ? Math.round(raw * b.armorPen) : raw, flat = Math.hypot(x - at.x, z - at.z) || 1;
+      this.hurt(p, this.creditor(src), { raw, health: through, armor: Math.min(p.armor, Math.ceil((raw - through) / 2)) }, 'body', cause, (x - at.x) / flat, (z - at.z) / flat);
+    }
   }
 
   private fire(p: Player, shot: Shot, viewTick: number): void {
-    p.shieldUntil = 0;
     this.broadcast({
       k: 'shot', p: p.idx, w: shot.weapon, h: shot.heavy,
-      o: [+shot.eye.x.toFixed(2), +shot.eye.y.toFixed(2), +shot.eye.z.toFixed(2)],
+      o: [r2(shot.eye.x), r2(shot.eye.y), r2(shot.eye.z)],
       y: +shot.yaw.toFixed(4), x: +shot.pitch.toFixed(4), s: shot.seed, sp: +shot.spread.toFixed(4),
     }, p);
 
     // Lag compensation: test against where the shooter saw everyone, within limits.
     const at = Math.max(this.tick - MAX_REWIND_TICKS, Math.min(this.tick - 1, viewTick));
-    const targets = this.list().filter((q) => this.hostile(p, q)).map((q) => ({ q, pose: q.poseAt(at) }));
+    const targets = this.list().filter((q) => q !== p && q.alive && !this.sameSide(p, q)).map((q) => ({ q, pose: q.poseAt(at) }));
     const def = WEAPONS[shot.weapon];
     if (shot.weapon === 'knife') return this.stab(p, shot, targets);
 
-    const hits = new Map<Player, { health: number; armor: number; zone: HitZone; at: Vec3; dir: Vec3 }>();
+    const hits = new Map<Player, Damage & { zone: HitZone; at: Vec3; dir: Vec3 }>();
     for (const d of pelletDirs(shot.yaw, shot.pitch, shot.spread, shot.seed, def.pellets)) {
       let reach = this.map.rays.raycast(shot.eye, d, def.range)?.t ?? def.range;
       let best: { q: Player; zone: HitZone } | null = null;
@@ -387,18 +496,19 @@ export class Room {
         if (h) { reach = h.t; best = { q, zone: h.zone }; }
       }
       if (!best) continue;
-      const armor = best.q.armor - (hits.get(best.q)?.armor ?? 0);
-      const dmg = computeDamage(def, def.damage, best.zone, reach, armor);
       const prev = hits.get(best.q);
-      const point = { x: shot.eye.x + d.x * reach, y: shot.eye.y + d.y * reach, z: shot.eye.z + d.z * reach };
+      const dmg = blow(def, def.damage, best.zone, reach, best.q.armor - (prev?.armor ?? 0));
       if (prev) {
-        prev.health += dmg.health; prev.armor += dmg.armor;
+        prev.raw += dmg.raw; prev.health += dmg.health; prev.armor += dmg.armor;
         if (best.zone === 'head') prev.zone = 'head';
-      } else hits.set(best.q, { ...dmg, zone: best.zone, at: point, dir: d });
+      } else {
+        const point = { x: shot.eye.x + d.x * reach, y: shot.eye.y + d.y * reach, z: shot.eye.z + d.z * reach };
+        hits.set(best.q, { ...dmg, zone: best.zone, at: point, dir: d });
+      }
     }
     for (const [q, h] of hits) {
-      this.broadcast({ k: 'blood', at: [+h.at.x.toFixed(2), +h.at.y.toFixed(2), +h.at.z.toFixed(2)], zone: h.zone, victim: q.idx });
-      this.applyDamage(q, p, h.health, h.armor, h.zone, shot.weapon, h.dir.x, h.dir.z);
+      this.splash(q, h.at, h.zone);
+      this.hurt(q, p, h, h.zone, shot.weapon, h.dir.x, h.dir.z);
     }
   }
 
@@ -419,62 +529,91 @@ export class Room {
     const facing = viewDir(hit.yaw, 0);
     const behind = facing.x * hit.d.x + facing.z * hit.d.z > 0.5;
     const base = (shot.heavy ? KNIFE_HEAVY.damage : def.damage) * (behind ? KNIFE_HEAVY.backstabMult : 1);
-    const dmg = computeDamage(def, base, 'body', 0, hit.q.armor);
     const e = shot.eye, d = hit.d;
-    this.broadcast({ k: 'blood', at: [+(e.x + d.x * reach).toFixed(2), +(e.y + d.y * reach).toFixed(2), +(e.z + d.z * reach).toFixed(2)], zone: 'body', victim: hit.q.idx });
-    this.applyDamage(hit.q, p, dmg.health, dmg.armor, 'body', 'knife', d.x, d.z);
+    this.splash(hit.q, { x: e.x + d.x * reach, y: e.y + d.y * reach, z: e.z + d.z * reach }, 'body');
+    this.hurt(hit.q, p, blow(def, base, 'body', 0, hit.q.armor), 'body', 'knife', d.x, d.z);
   }
 
-  private applyDamage(victim: Player, attacker: Player | null, health: number, armor: number, zone: HitZone,
-    cause: WeaponId | 'bomb' | 'fall', dx: number, dz: number): void {
-    if (!victim.alive || this.tick < victim.shieldUntil || this.phase === Phase.MatchEnd) return;
-    const dealt = Math.min(victim.hp, health);
+  /** Blood says who was hit, so while that is a secret only those who can see it are told. */
+  private splash(victim: Player, at: Vec3, zone: HitZone): void {
+    const e: GameEvent = { k: 'blood', at: [r2(at.x), r2(at.y), r2(at.z)], zone, victim: victim.idx };
+    if (!this.mode.secret) return this.broadcast(e);
+    for (const q of this.players.values()) if (q === victim || this.map.rays.clear(eyeOf(q.sim), at)) this.emit(q, e);
+  }
+
+  /** The only place where anybody loses health. `by` is null when there is nobody to blame. */
+  hurt(victim: Player, by: Player | null, d: Damage, zone: HitZone, cause: Cause, dx: number, dz: number): void {
+    if (!victim.alive || this.tick < victim.shieldUntil || this.phase === Phase.MatchEnd || this.phase === Phase.Freeze) return;
+    // An Aegis shield soaks up the whole blow. Only what is left over meets armor and health.
+    const soaked = Math.min(victim.overshield, d.raw), left = soaked > 0 ? 1 - soaked / d.raw : 1;
+    victim.overshield -= soaked;
+    const dealt = Math.min(victim.hp, Math.round(d.health * left)), armor = Math.round(d.armor * left);
     victim.hp -= dealt;
     victim.armor = Math.max(0, victim.armor - armor);
-    const kill = victim.hp <= 0;
+    const kill = victim.hp <= 0, attacker = by === victim ? null : by;
     if (attacker) {
       attacker.damage += dealt;
       victim.damageFrom.set(attacker.idx, (victim.damageFrom.get(attacker.idx) ?? 0) + dealt);
-      this.emit(attacker, { k: 'hit', victim: victim.idx, dmg: dealt, zone, kill, armor: armor > 0 });
+      this.emit(attacker, { k: 'hit', victim: victim.idx, dmg: dealt + soaked, zone, kill, armor: armor + soaked > 0 });
     }
-    this.emit(victim, { k: 'hurt', from: attacker?.idx ?? NOBODY, dmg: dealt, dx: +dx.toFixed(2), dz: +dz.toFixed(2) });
+    this.emit(victim, { k: 'hurt', from: this.mode.secret ? NOBODY : by?.idx ?? NOBODY, dmg: dealt + soaked, dx: r2(dx), dz: r2(dz) });
     if (kill) this.kill(victim, attacker, cause, zone === 'head', dx, dz);
   }
 
-  private kill(victim: Player, attacker: Player | null, cause: WeaponId | 'bomb' | 'fall', head: boolean, dx: number, dz: number): void {
-    victim.alive = false;
-    victim.using = false;
+  private kill(victim: Player, killer: Player | null, cause: Cause, head: boolean, dx: number, dz: number): void {
+    const secret = this.mode.secret === true, team = isTeamMode(this.options.mode);
     victim.deaths++;
     let assist = NOBODY, most = 34;
     for (const [idx, dmg] of victim.damageFrom) {
-      if (idx !== attacker?.idx && dmg > most && this.players.has(idx)) { assist = idx; most = dmg; }
+      if (idx !== killer?.idx && dmg > most && this.players.has(idx)) { assist = idx; most = dmg; }
     }
     if (assist !== NOBODY) this.players.get(assist)!.assists++;
-    if (attacker) { attacker.kills++; if (head) attacker.headshots++; }
-    this.broadcast({ k: 'kill', killer: attacker?.idx ?? NOBODY, victim: victim.idx, assist, w: cause, head, dx: +dx.toFixed(2), dz: +dz.toFixed(2) });
-    this.dropBombIfCarried(victim);
-    if (this.options.mode === 'deathmatch' || this.phase === Phase.Warmup || this.phase === Phase.Countdown) {
-      victim.respawnAt = this.tick + secs(DM.respawnSeconds);
-    } else victim.respawnAt = 0;
-    this.dirty = true;
+    if (killer) {
+      killer.kills++;
+      if (head) killer.headshots++;
+      // Somebody who changed sides while their grenade was in the air has not beaten an enemy.
+      if (!team || killer.team !== victim.team) killer.sim.boost = Math.min(STREAK_KILLS, killer.sim.boost + 1);
+    }
+    const e: GameEvent = {
+      k: 'kill', killer: killer?.idx ?? NOBODY, victim: victim.idx, assist: secret ? NOBODY : assist, w: cause, head, dx: r2(dx), dz: r2(dz),
+    };
+    const hidden: GameEvent = { k: 'kill', killer: NOBODY, victim: victim.idx, assist: NOBODY, w: 'unknown', head: false, dx: 0, dz: 0, secret: true };
+    for (const q of this.players.values()) this.emit(q, secret && q !== victim && q !== killer ? hidden : e);
+    this.mode.onKill?.(victim, killer, cause);
+    this.items.dropFrom(victim);
+    victim.down();
+    this.mode.onDown?.(victim);
+    // A streak is broken by dying where people come back at once. One life per round is rarely enough for three kills.
+    if (!isRoundMode(this.options.mode) && victim.sim.boost < STREAK_KILLS) victim.sim.boost = 0;
+    victim.respawnAt = this.nextRespawn();
+    // A roster sent out of turn would tell everyone that something happened.
+    if (secret) { victim.needsRoster = true; if (killer) killer.needsRoster = true; } else this.dirty = true;
   }
 
   /* ================================================================ */
   /* Spawning                                                          */
   /* ================================================================ */
 
-  private spawn(p: Player): void {
-    const s = this.pickSpawn(p);
-    p.sim = createSim(p.primary);
+  /** Tick at which somebody who drops out now returns, or 0 when that takes a new round. */
+  private nextRespawn(): number {
+    if (this.phase === Phase.Warmup || this.phase === Phase.Countdown || this.options.mode === 'deathmatch') return this.tick + secs(DM.respawnSeconds);
+    return this.options.mode === 'hotspot' ? this.tick + secs(HOTSPOT.respawnSeconds) : 0;
+  }
+
+  spawn(p: Player): void {
+    const s = this.mode.spawnPoint(p), { primary, secondary, ability } = p.loadout, { boost } = p.sim;
+    p.down();
+    p.sim = createSim(primary, secondary, ability);
     p.sim.x = s.x; p.sim.y = s.y; p.sim.z = s.z;
-    p.sim.draw = WEAPONS[p.primary].drawTime;
+    p.sim.draw = WEAPONS[primary].drawTime;
+    p.sim.boost = boost;
     p.yaw = p.spawnYaw = s.yaw;
     p.pitch = 0;
     p.hp = HEALTH_MAX; p.armor = ARMOR_MAX;
-    p.alive = true; p.using = false;
+    p.alive = true; p.absent = false;
     p.spawnId = (p.spawnId + 1) & 255;
     p.respawnAt = 0;
-    p.shieldUntil = this.options.mode === 'deathmatch' ? this.tick + secs(DM.protectionSeconds) : 0;
+    p.shieldUntil = isRoundMode(this.options.mode) ? 0 : this.tick + secs(DM.protectionSeconds);
     p.damageFrom.clear();
     p.clearHistory(this.tick);
     p.record(this.tick);
@@ -482,314 +621,90 @@ export class Room {
     this.dirty = true;
   }
 
-  private pickSpawn(p: Player): Spawn {
-    const { attackers, defenders, deathmatch } = this.map.def.spawns;
-    const living = this.list().filter((q) => q !== p && q.alive);
-    if (this.options.mode === 'bomb') {
-      const pool = p.team === 'attackers' ? attackers : defenders;
-      const open = pool.filter((s) => living.every((q) => Math.hypot(q.sim.x - s.x, q.sim.z - s.z) > 0.9));
-      const from = open.length ? open : pool;
-      return from[Math.floor(Math.random() * Math.min(5, from.length))]!;
-    }
-    // Deathmatch: far from everyone, and preferably out of sight.
-    const scored = deathmatch.map((s) => {
-      let score = Math.random() * 4;
-      let nearest = 40;
-      for (const q of living) {
-        nearest = Math.min(nearest, Math.hypot(q.sim.x - s.x, q.sim.z - s.z));
-        const eye = { x: q.sim.x, y: q.sim.y + eyeHeight(q.sim.crouch), z: q.sim.z };
-        if (this.map.rays.clear(eye, { x: s.x, y: s.y + 1.4, z: s.z })) score -= 18;
-      }
-      return { s, score: score + nearest };
-    }).sort((a, b) => b.score - a.score);
-    return scored[Math.floor(Math.random() * 3)]!.s;
-  }
-
-  private respawnWaiting(): void {
+  respawnWaiting(): void {
     for (const p of this.players.values()) {
       if (p.deployed && !p.alive && p.connected && this.tick >= p.respawnAt) this.spawn(p);
     }
   }
 
-  /* ================================================================ */
-  /* Bomb                                                              */
-  /* ================================================================ */
-
-  private dropBombIfCarried(p: Player): void {
-    if (this.bomb.state !== BombState.Carried || this.bomb.carrier !== p.idx) return;
-    this.placeDropped(p);
-  }
-
-  /** The charge travels as a crouched body would, so it always rests where somebody can reach it. */
-  private placeDropped(p: Player, dx = 0, dz = 0): void {
-    const at = { x: p.sim.x, y: p.sim.y, z: p.sim.z }, w = this.map.move, h = bodyHeight(1);
-    if (dx !== 0 || dz !== 0) {
-      moveAxis(w, at, h, 'y', PLAYER.stepHeight);
-      moveAxis(w, at, h, 'x', dx);
-      moveAxis(w, at, h, 'z', dz);
-    }
-    moveAxis(w, at, h, 'y', -20);
-    // Lie on the floor under the middle, unless that is far below the edge it hangs over.
-    const down = this.map.rays.raycast({ x: at.x, y: at.y + 0.5, z: at.z }, { x: 0, y: -1, z: 0 }, 1.7);
-    Object.assign(this.bomb, { state: BombState.Dropped, carrier: NOBODY, x: at.x, y: down ? at.y + 0.5 - down.t : at.y, z: at.z, progress: 0, actor: NOBODY });
-    this.actionTicks = 0;
-    this.broadcast({ k: 'bombDropped' });
-  }
-
-  private throwBomb(p: Player): void {
-    if (this.bomb.state !== BombState.Carried || this.bomb.carrier !== p.idx || p.using) return;
-    const d = viewDir(p.yaw, 0);
-    this.bomb.blockedPicker = p.idx;
-    this.bomb.blockedUntil = this.tick + secs(1.5);
-    this.placeDropped(p, d.x * 1.85, d.z * 1.85);
-  }
-
-  private stepBomb(): void {
-    const b = this.bomb;
-    if (b.state === BombState.Carried) {
-      const c = this.players.get(b.carrier);
-      if (c?.alive) { b.x = c.sim.x; b.y = c.sim.y; b.z = c.sim.z; }
-    }
-    if (b.state === BombState.Dropped && this.phase === Phase.Live) {
-      for (const p of this.players.values()) {
-        if (!p.alive || p.team !== 'attackers') continue;
-        if (p.idx === b.blockedPicker && this.tick < b.blockedUntil) continue;
-        if (Math.hypot(p.sim.x - b.x, p.sim.z - b.z) < ROUND.pickupRange && Math.abs(p.sim.y - b.y) < 1.5) {
-          b.state = BombState.Carried; b.carrier = p.idx;
-          this.broadcast({ k: 'bombPicked', p: p.idx });
-          break;
-        }
-      }
-    }
-
-    // Plant and defuse progress belongs to one player at a time and resets when they let go.
-    // A late packet must not finish a plant after the round has been decided.
-    const open = this.phase === Phase.Live || this.phase === Phase.Planted;
-    const busy = !open ? undefined : this.list().find((p) => p.alive && p.using && (b.actor === NOBODY || b.actor === p.idx))
-      ?? this.list().find((p) => p.alive && p.using);
-    if (!busy) { b.actor = NOBODY; b.progress = 0; this.actionTicks = 0; return; }
-    if (b.actor !== busy.idx) { b.actor = busy.idx; this.actionTicks = 0; }
-    this.actionTicks++;
-    const planting = busy.team === 'attackers';
-    const need = secs(planting ? this.rules.plantSeconds : this.rules.defuseSeconds);
-    b.progress = Math.min(1, this.actionTicks / need);
-    if (this.actionTicks < need) return;
-    busy.using = false;
-    b.actor = NOBODY; b.progress = 0; this.actionTicks = 0;
-    if (planting) this.plant(busy); else this.defuse(busy);
-  }
-
-  private plant(p: Player): void {
-    const b = this.bomb;
-    Object.assign(b, { state: BombState.Planted, carrier: NOBODY, x: p.sim.x, y: p.sim.y, z: p.sim.z, planter: p.idx, timer: secs(this.rules.bombSeconds) });
-    const { A } = this.map.def.sites;
-    const site = p.sim.x > A.x0 && p.sim.x < A.x1 && p.sim.z > A.z0 && p.sim.z < A.z1 ? 'A' : 'B';
-    this.setPhase(Phase.Planted, this.rules.bombSeconds);
-    this.broadcast({ k: 'bombPlanted', p: p.idx, site });
-  }
-
-  private defuse(p: Player): void {
-    this.bomb.state = BombState.Defused;
-    this.broadcast({ k: 'bombDefused', p: p.idx });
-    this.endRound('defenders', 'defused');
-  }
-
-  private explode(): void {
-    const b = this.bomb;
-    b.state = BombState.Exploded;
-    this.broadcast({ k: 'bombExploded', at: [+b.x.toFixed(2), +b.y.toFixed(2), +b.z.toFixed(2)] });
-    for (const p of this.list()) {
-      if (!p.alive) continue;
-      const d = Math.hypot(p.sim.x - b.x, p.sim.y - b.y, p.sim.z - b.z);
-      const dmg = Math.round(ROUND.bombDamage * (1 - d / ROUND.bombRadius));
-      if (dmg > 0) {
-        const n = Math.hypot(p.sim.x - b.x, p.sim.z - b.z) || 1;
-        this.applyDamage(p, null, dmg, 0, 'body', 'bomb', (p.sim.x - b.x) / n, (p.sim.z - b.z) / n);
-      }
-    }
-    this.endRound('attackers', 'exploded');
-  }
-
-  private clearBomb(): void {
-    Object.assign(this.bomb, { state: BombState.None, carrier: NOBODY, x: 0, y: 0, z: 0, timer: 0, progress: 0, actor: NOBODY, planter: NOBODY, blockedPicker: NOBODY });
-    this.actionTicks = 0;
+  /** Put everyone back at a spawn, whatever state they were in. */
+  respawnEveryone(): void {
+    for (const p of this.players.values()) { p.down(); p.respawnAt = 0; }
+    this.respawnWaiting();
   }
 
   /* ================================================================ */
-  /* Match flow                                                        */
+  /* Match flow, as far as all modes share it                          */
   /* ================================================================ */
 
-  private setPhase(phase: Phase, seconds: number): void {
+  setPhase(phase: Phase, seconds: number): void {
     this.phase = phase;
     this.phaseEnd = seconds > 0 ? this.tick + secs(seconds) : 0;
-    this.dirty = this.urgent = true;
+    this.markDirty(true);
   }
 
-  private get phaseOver(): boolean { return this.phaseEnd > 0 && this.tick >= this.phaseEnd; }
+  get phaseOver(): boolean { return this.phaseEnd > 0 && this.tick >= this.phaseEnd; }
+  /** Keep the phase going for at least this much longer. */
+  holdPhase(seconds: number): void { this.phaseEnd = Math.max(this.phaseEnd, this.tick + secs(seconds)); }
 
   private resetMatch(): void {
-    this.scoreA = this.scoreD = this.round = 0;
-    this.clearBomb();
+    this.scoreA = this.scoreD = this.round = this.goal = 0;
+    this.mode.reset();
+    this.items.clear();
     this.setPhase(Phase.Warmup, 0);
   }
 
-  private deployed(team?: Team): Player[] {
-    return this.list().filter((p) => p.deployed && (team === undefined || p.team === team));
+  /** Free play until enough players are in, then a short countdown to `start`. */
+  stepWarmup(ready: boolean, start: () => void): void {
+    this.respawnWaiting();
+    if (this.phase === Phase.Warmup) { if (ready) this.setPhase(Phase.Countdown, this.rules.warmupCountdownSeconds); }
+    else if (!ready) this.setPhase(Phase.Warmup, 0);
+    else if (this.phaseOver) start();
   }
 
-  private stepBombMode(): void {
-    const ready = this.deployed('attackers').length > 0 && this.deployed('defenders').length > 0;
-    const playing = this.phase >= Phase.Freeze && this.phase <= Phase.RoundEnd;
-    // Leaving after the deciding round does not undo the match.
-    const decided = this.phase === Phase.RoundEnd && Math.max(this.scoreA, this.scoreD) >= this.goal;
-    if (playing && !ready && !decided) {
-      this.broadcast({ k: 'notice', text: 'Not enough players. Back to warm-up.' });
-      this.resetMatch();
-      this.respawnWaiting();
-      return;
-    }
-    switch (this.phase) {
-      case Phase.Warmup:
-        this.respawnWaiting();
-        if (ready) this.setPhase(Phase.Countdown, this.rules.warmupCountdownSeconds);
-        break;
-      case Phase.Countdown:
-        this.respawnWaiting();
-        if (!ready) this.setPhase(Phase.Warmup, 0);
-        else if (this.phaseOver) this.startMatch();
-        break;
-      case Phase.Freeze:
-        this.respawnWaiting();
-        // A whole side offline means a dropped connection, not a forfeit: hold the round for them.
-        if (!this.anyOnline('attackers') || !this.anyOnline('defenders')) {
-          this.phaseEnd = Math.max(this.phaseEnd, this.tick + secs(this.rules.freezeSeconds));
-        }
-        if (this.phaseOver) {
-          this.giveBomb();
-          this.setPhase(Phase.Live, this.rules.liveSeconds);
-          this.broadcast({ k: 'roundLive' });
-        }
-        break;
-      case Phase.Live:
-        if (!this.anyAlive('attackers')) this.endRound('defenders', 'elimination');
-        else if (!this.anyAlive('defenders')) this.endRound('attackers', 'elimination');
-        else if (this.phaseOver) this.endRound('defenders', 'time');
-        break;
-      case Phase.Planted:
-        this.bomb.timer = Math.max(0, this.phaseEnd - this.tick);
-        if (this.phaseOver) this.explode();
-        else if (!this.anyAlive('defenders')) this.endRound('attackers', 'elimination');
-        break;
-      case Phase.RoundEnd:
-        if (this.bomb.state === BombState.Planted) this.bomb.timer = Math.max(0, this.bomb.timer - 1);
-        if (this.phaseOver) this.nextRound();
-        break;
-      case Phase.MatchEnd:
-        if (this.phaseOver) { this.resetMatch(); this.newWarmup(); }
-        break;
-    }
+  /** Too few players left to go on. */
+  abandon(): void {
+    this.broadcast({ k: 'notice', text: 'Not enough players. Back to warm-up.' });
+    this.resetMatch();
+    this.respawnWaiting();
   }
 
-  private anyAlive(team: Team): boolean {
-    for (const p of this.players.values()) if (p.alive && p.team === team) return true;
-    return false;
-  }
-
-  private anyOnline(team: Team): boolean { return this.deployed(team).some((p) => p.connected); }
-
-  /** Hand the charge to a random attacker unless someone already has it. */
-  private giveBomb(): void {
-    const carriers = this.deployed('attackers').filter((p) => p.alive);
-    if (this.bomb.state !== BombState.None || !carriers.length) return;
-    this.bomb.state = BombState.Carried;
-    this.bomb.carrier = carriers[Math.floor(Math.random() * carriers.length)]!.idx;
-  }
-
-  private startMatch(): void {
+  /** Scores back to zero and an empty field. The mode decides how play begins. */
+  startMatch(goal: number): void {
     this.scoreA = this.scoreD = this.round = 0;
-    this.goal = this.options.roundsToWin;
+    this.goal = goal;
     for (const p of this.players.values()) p.resetStats();
+    this.powers.clear();
+    this.items.clear();
     this.broadcast({ k: 'matchStart' });
-    this.beginRound(false);
   }
 
-  private beginRound(swapped: boolean): void {
+  /** A new round with everyone alive again and nothing left over from the last one. */
+  beginRound(freezeSeconds: number): void {
     this.round++;
-    this.clearBomb();
-    this.setPhase(Phase.Freeze, this.rules.freezeSeconds);
-    for (const p of this.players.values()) p.alive = false;
-    for (const p of this.deployed()) if (p.connected) this.spawn(p);
-    this.giveBomb();
-    this.broadcast({ k: 'roundStart', round: this.round, swapped });
+    this.powers.clear();
+    this.items.clear();
+    this.setPhase(Phase.Freeze, freezeSeconds);
+    this.respawnEveryone();
   }
 
-  private endRound(winner: Team, reason: RoundReason): void {
-    if (this.phase === Phase.RoundEnd || this.phase === Phase.MatchEnd) return;
-    if (winner === 'attackers') this.scoreA++; else this.scoreD++;
-    this.setPhase(Phase.RoundEnd, this.rules.endSeconds);
-    this.broadcast({ k: 'roundEnd', winner, reason });
-  }
-
-  private nextRound(): void {
-    const { goal } = this;
-    if (this.scoreA >= goal || this.scoreD >= goal) {
-      const winner: Team = this.scoreA > this.scoreD ? 'attackers' : 'defenders';
-      return this.finishMatch(winner, NOBODY);
-    }
-    // Sides swap once, after the most rounds that can be played without a winner on either half.
-    const swap = this.round === goal - 1;
-    if (swap) {
-      for (const p of this.players.values()) {
-        if (p.team !== 'none') p.team = p.team === 'attackers' ? 'defenders' : 'attackers';
-      }
-      [this.scoreA, this.scoreD] = [this.scoreD, this.scoreA];
-    }
-    this.beginRound(swap);
-  }
-
-  private finishMatch(winner: Team, winnerIdx: number): void {
+  finishMatch(winner: Team, winnerIdx: number): void {
+    const { mode, map } = this.options;
     this.setPhase(Phase.MatchEnd, this.rules.matchEndSeconds);
     this.broadcast({ k: 'matchEnd', winner, winnerIdx });
     this.onMatchEnd({
-      mode: this.options.mode, map: this.options.map,
+      mode, map,
       players: this.deployed().map((p) => ({
         guestId: p.guestId, name: p.name, kills: p.kills, deaths: p.deaths,
-        won: this.options.mode === 'bomb' ? p.team === winner : p.idx === winnerIdx,
+        won: isTeamMode(mode) ? p.team === winner : p.idx === winnerIdx,
       })),
     });
   }
 
   /** Everyone still here starts the next warm-up fresh. */
   private newWarmup(): void {
-    for (const p of this.players.values()) { p.alive = false; p.respawnAt = 0; p.resetStats(); }
-    this.respawnWaiting();
-  }
-
-  private stepDeathmatch(): void {
-    switch (this.phase) {
-      case Phase.Warmup:
-      case Phase.Countdown:
-        this.respawnWaiting();
-        if (this.deployed().length >= 2) {
-          for (const p of this.players.values()) { p.resetStats(); p.alive = false; p.respawnAt = 0; }
-          this.setPhase(Phase.Live, this.rules.dmSeconds ?? this.options.dmMinutes * 60);
-          this.respawnWaiting();
-          this.broadcast({ k: 'matchStart' });
-        }
-        break;
-      case Phase.Live:
-        this.respawnWaiting();
-        if (this.phaseOver) {
-          const top = this.deployed().sort((a, b) => b.kills - a.kills || a.deaths - b.deaths)[0];
-          this.finishMatch('none', top?.idx ?? NOBODY);
-        }
-        break;
-      case Phase.MatchEnd:
-        if (this.phaseOver) { this.resetMatch(); this.newWarmup(); }
-        break;
-      default:
-        this.setPhase(Phase.Warmup, 0);
-    }
+    for (const p of this.players.values()) p.resetStats();
+    this.respawnEveryone();
   }
 
   /* ================================================================ */
@@ -797,12 +712,23 @@ export class Room {
   /* ================================================================ */
 
   private flush(): void {
-    const state = this.dirty && (this.urgent || this.tick % 6 === 0) ? this.state() : null;
-    if (state) this.dirty = this.urgent = false;
+    const due = this.urgent || this.tick % 6 === 0, roster = this.dirty && due;
+    if (roster) this.dirty = this.urgent = false;
+    const news = this.items.changed ? this.items.view() : null;
+    this.items.changed = false;
+    // Without secrets everyone gets the same roster.
+    let common: RoomState | null = null;
     const snap = this.tick % SNAPSHOT_EVERY === 0;
     for (const p of this.players.values()) {
       if (!p.connected) continue;
-      if (state) p.sink.send('room:state', state);
+      if (roster || (p.needsRoster && due)) {
+        p.needsRoster = false;
+        p.sink.send('room:state', this.mode.secret ? this.state(p) : common ??= this.state(p));
+      }
+      if (p.deployed && (news || p.needsWorld)) {
+        p.needsWorld = false;
+        p.outbox.push({ k: 'world', items: news ?? this.items.view() });
+      }
       if (p.outbox.length) {
         if (p.deployed) p.sink.send('ev', p.outbox.slice());
         p.outbox.length = 0;
